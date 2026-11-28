@@ -236,11 +236,25 @@ function onPause(id) {
   save();
 }
 
+let tabChangeSeq = 0;
+let tabChangeApplied = 0;
+
 async function tabChange(tab) {
   if (state.ignoredTabs.has(tab.id)) return;
 
   if (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
     return;
+
+  const seq = ++tabChangeSeq;
+  // documentPictureInPicture windows get focus like a tab; the opener tab reports that with tabFocus instead.
+  if (
+    !state.media.has(tab.id) &&
+    (await send(tab.id, 'documentPiP')) === 'true'
+  )
+    return;
+  // A newer tab change was applied while waiting.
+  if (seq < tabChangeApplied) return;
+  tabChangeApplied = seq;
 
   state.activeTab = tab.id;
   save();

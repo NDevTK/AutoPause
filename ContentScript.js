@@ -22,6 +22,8 @@ if (window.documentPictureInPicture)
       event.window.addEventListener('focus', (e) => {
         if (e.isTrusted) send('tabFocus');
       });
+      // The documentPictureInPicture window takes focus when it opens, possibly before the listener above.
+      send('tabFocus');
     }
   });
 

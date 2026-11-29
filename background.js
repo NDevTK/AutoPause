@@ -175,8 +175,12 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       break;
     case 'documentPiPAudible':
       // Security: Can be faked by the website, but onPlay still applies denyPlay to this tab.
-      if (state.media.has(sender.tab.id))
+      if (!state.media.has(sender.tab.id)) break;
+      if (message.body === true) {
         onPlay({...sender.tab, audible: true});
+      } else if (message.body === false && !sender.tab.audible) {
+        onPause(sender.tab.id);
+      }
       break;
   }
   save();
@@ -506,6 +510,16 @@ function remove(tabId) {
 // Detect changes to audible status of tabs
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await initializationCompletePromise;
+  // documentPictureInPicture windows have their own windowId and can be their own audible tab;
+  // their media is tracked by the opener tab.
+  if (
+    hasProperty(changeInfo, 'audible') &&
+    !state.media.has(tabId) &&
+    (await send(tabId, 'documentPiP')) === 'true'
+  ) {
+    send(tabId, 'documentPiPAudible', changeInfo.audible);
+    return;
+  }
   if (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
     return;
   if (state.ignoredTabs.has(tabId)) return;
@@ -528,14 +542,6 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
   save();
   if (!hasProperty(changeInfo, 'audible')) return; // Bool that contains if audio is playing on tab.
-  // documentPictureInPicture windows can be their own audible tab; their media is tracked by the opener tab.
-  if (
-    !state.media.has(tabId) &&
-    (await send(tabId, 'documentPiP')) === 'true'
-  ) {
-    if (changeInfo.audible) send(tabId, 'documentPiPAudible');
-    return;
-  }
 
   if (changeInfo.audible) {
     // If no play message was received from the content script, assume there's no permission.
@@ -566,6 +572,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       pendingAudible.delete(tabId);
     }
     state.otherTabs.delete(tabId);
+    // In Firefox (and Chrome for PiP-created media), moving media into documentPictureInPicture makes the opener tab inaudible while it's still playing there.
+    if (
+      tabId === state.mediaPlaying &&
+      state.media.has(tabId) &&
+      (await send(tabId, 'documentPiPPlaying')) === 'true'
+    )
+      return;
     onPause(tabId);
   }
   save();

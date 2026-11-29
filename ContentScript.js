@@ -8,8 +8,9 @@ var Elements = new Map();
 if (window.documentPictureInPicture)
   documentPictureInPicture.addEventListener('enter', (event) => {
     if (event.isTrusted && event instanceof DocumentPictureInPictureEvent) {
+      const pipDoc = event.window.document;
       // For the top documentPictureInPicture window, we share the opener tab's audible value.
-      addListener(event.window.document);
+      addListener(pipDoc);
       // WindowScript in the documentPictureInPicture window hands its detached/shadow media to the opener.
       event.window.addEventListener(
         'autopauseextension-media',
@@ -19,10 +20,21 @@ if (window.documentPictureInPicture)
           passive: true
         }
       );
-      // The documentPictureInPicture window can be audible instead of this tab; its content script fires this.
+      // The documentPictureInPicture window can be audible instead of this tab; its content script fires these.
       event.window.addEventListener(
         'autopauseextension-audible',
-        () => send('documentPiPAudible'),
+        () => {
+          checkShadow(pipDoc);
+          send('documentPiPAudible', true);
+        },
+        {
+          capture: true,
+          passive: true
+        }
+      );
+      event.window.addEventListener(
+        'autopauseextension-inaudible',
+        () => send('documentPiPAudible', false),
         {
           capture: true,
           passive: true
@@ -31,6 +43,27 @@ if (window.documentPictureInPicture)
       event.window.addEventListener('focus', (e) => {
         if (e.isTrusted) send('tabFocus');
       });
+      event.window.addEventListener(
+        'pagehide',
+        () => {
+          // Give the page's pagehide handlers a chance to move media back to the opener.
+          setTimeout(() => {
+            let removed = false;
+            Elements.forEach((data, e) => {
+              if (isDeadMedia(e)) {
+                try {
+                  data.controller?.abort();
+                  normalPlayback(e);
+                } catch {}
+                Elements.delete(e);
+                removed = true;
+              }
+            });
+            if (removed && !isPlaying()) send('pause');
+          }, 100);
+        },
+        {passive: true}
+      );
       // The documentPictureInPicture window takes focus when it opens, possibly before the listener above.
       send('tabFocus');
     }
@@ -93,7 +126,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       break;
     case 'documentPiPAudible':
       if (isDocumentPiP())
-        window.dispatchEvent(new Event('autopauseextension-audible'));
+        window.dispatchEvent(
+          new Event(
+            message.body
+              ? 'autopauseextension-audible'
+              : 'autopauseextension-inaudible'
+          )
+        );
+      break;
+    case 'documentPiPPlaying':
+      if (isDocumentPiPPlaying()) sendResponse('true');
       break;
     case 'pauseOther':
       pauseOther(message.body);
@@ -209,6 +251,32 @@ function isDocumentPiP() {
   }
 }
 
+function isDeadMedia(e) {
+  try {
+    return !e.ownerDocument?.defaultView;
+  } catch {
+    return true;
+  }
+}
+
+function isInDocument(e, doc) {
+  let root = e.getRootNode();
+  while (root && root.nodeType === Node.DOCUMENT_FRAGMENT_NODE && root.host) {
+    root = root.host.getRootNode();
+  }
+  return root === doc || e.ownerDocument === doc;
+}
+
+function isDocumentPiPPlaying() {
+  if (!window.documentPictureInPicture?.window) return false;
+  const pipDoc = documentPictureInPicture.window.document;
+  checkShadow(pipDoc, false);
+  for (const e of Elements.keys()) {
+    if (!isPaused(e) && !isMuted(e) && isInDocument(e, pipDoc)) return true;
+  }
+  return false;
+}
+
 function validMedia(e) {
   // documentPictureInPicture window.top media is tracked by the opener.
   if (isDocumentPiP()) return false;
@@ -256,8 +324,8 @@ function addMedia(src) {
     // On insecure websites we can't have an ID :(
   }
 
-  Elements.set(src, {id: mediaID});
   let controller = new AbortController();
+  Elements.set(src, {id: mediaID, controller});
 
   src.addEventListener(
     'volumechange',

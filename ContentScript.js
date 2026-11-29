@@ -19,6 +19,15 @@ if (window.documentPictureInPicture)
           passive: true
         }
       );
+      // The documentPictureInPicture window can be audible instead of this tab; its content script fires this.
+      event.window.addEventListener(
+        'autopauseextension-audible',
+        () => send('documentPiPAudible'),
+        {
+          capture: true,
+          passive: true
+        }
+      );
       event.window.addEventListener('focus', (e) => {
         if (e.isTrusted) send('tabFocus');
       });
@@ -81,6 +90,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'documentPiP':
       if (!isDocumentPiP()) break;
       sendResponse('true');
+      break;
+    case 'documentPiPAudible':
+      if (isDocumentPiP())
+        window.dispatchEvent(new Event('autopauseextension-audible'));
       break;
     case 'pauseOther':
       pauseOther(message.body);

@@ -173,6 +173,11 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       // Security: Verify the action is actually a real tab activation (documentPictureInPicture)
       tabChange(sender.tab);
       break;
+    case 'documentPiPAudible':
+      // Security: Can be faked by the website, but onPlay still applies denyPlay to this tab.
+      if (state.media.has(sender.tab.id))
+        onPlay({...sender.tab, audible: true});
+      break;
   }
   save();
 });
@@ -524,8 +529,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   save();
   if (!hasProperty(changeInfo, 'audible')) return; // Bool that contains if audio is playing on tab.
   // documentPictureInPicture windows can be their own audible tab; their media is tracked by the opener tab.
-  if (!state.media.has(tabId) && (await send(tabId, 'documentPiP')) === 'true')
+  if (
+    !state.media.has(tabId) &&
+    (await send(tabId, 'documentPiP')) === 'true'
+  ) {
+    if (changeInfo.audible) send(tabId, 'documentPiPAudible');
     return;
+  }
 
   if (changeInfo.audible) {
     // If no play message was received from the content script, assume there's no permission.

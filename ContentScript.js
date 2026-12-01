@@ -9,7 +9,7 @@ if (window.documentPictureInPicture)
   documentPictureInPicture.addEventListener('enter', (event) => {
     if (event.isTrusted && event instanceof DocumentPictureInPictureEvent) {
       const pipDoc = event.window.document;
-      // For the top documentPictureInPicture window, we share the opener tab's audible value.
+      // Track media in the top documentPictureInPicture window from the opener tab.
       addListener(pipDoc);
       // WindowScript in the documentPictureInPicture window hands its detached/shadow media to the opener.
       event.window.addEventListener(
@@ -47,7 +47,7 @@ if (window.documentPictureInPicture)
         'pagehide',
         () => {
           send('documentPiPClose');
-          // Give the page's pagehide handlers a chance to move media back to the opener.
+          // Give the page's pagehide handlers and browser window teardown time to finish; pruneDead() guards the gap.
           setTimeout(() => {
             let removed = false;
             Elements.forEach((data, e) => {
@@ -65,8 +65,9 @@ if (window.documentPictureInPicture)
         },
         {passive: true}
       );
-      // The documentPictureInPicture window takes focus when it opens, possibly before the listener above.
-      send('tabFocus');
+      // The documentPictureInPicture window takes focus when opened by the user, possibly before the listener above.
+      if (document.hasFocus() || event.window.document.hasFocus())
+        send('tabFocus');
     }
   });
 
@@ -126,17 +127,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse('true');
       break;
     case 'documentPiPAudible':
-      if (isDocumentPiP())
-        window.dispatchEvent(
-          new Event(
-            message.body
-              ? 'autopauseextension-audible'
-              : 'autopauseextension-inaudible'
-          )
-        );
-      break;
-    case 'documentPiPPlaying':
-      if (isDocumentPiPPlaying()) sendResponse('true');
+      if (!isDocumentPiP()) break;
+      window.dispatchEvent(
+        new Event(
+          message.body
+            ? 'autopauseextension-audible'
+            : 'autopauseextension-inaudible'
+        )
+      );
+      sendResponse('true');
       break;
     case 'pauseOther':
       pauseOther(message.body);
@@ -155,6 +154,7 @@ function isPlaying() {
 }
 
 function isPaused(e) {
+  if (pruneDead(e)) return true;
   return e.paused || e.playbackRate === 0;
 }
 
@@ -192,7 +192,7 @@ function toggleRate() {
 
 function pauseOther(id) {
   Elements.forEach((data, e) => {
-    if (e.paused || isMuted(e)) return;
+    if (pruneDead(e) || e.paused || isMuted(e)) return;
     if (data.id !== id) e.pause();
   });
 }
@@ -260,22 +260,13 @@ function isDeadMedia(e) {
   }
 }
 
-function isInDocument(e, doc) {
-  let root = e.getRootNode();
-  while (root && root.nodeType === Node.DOCUMENT_FRAGMENT_NODE && root.host) {
-    root = root.host.getRootNode();
-  }
-  return root === doc || e.ownerDocument === doc;
-}
-
-function isDocumentPiPPlaying() {
-  if (!window.documentPictureInPicture?.window) return false;
-  const pipDoc = documentPictureInPicture.window.document;
-  checkShadow(pipDoc, false);
-  for (const e of Elements.keys()) {
-    if (!isPaused(e) && !isMuted(e) && isInDocument(e, pipDoc)) return true;
-  }
-  return false;
+function pruneDead(e) {
+  if (!isDeadMedia(e)) return false;
+  try {
+    Elements.get(e)?.controller?.abort();
+  } catch {}
+  Elements.delete(e);
+  return true;
 }
 
 function validMedia(e) {
@@ -305,6 +296,7 @@ function addListener(src) {
 }
 
 function isMuted(e) {
+  if (pruneDead(e)) return true;
   if (e.muted) return true;
   if (Elements.has(e)) {
     let data = Elements.get(e);
@@ -449,7 +441,7 @@ async function pause() {
 
 async function resume(shouldPlay) {
   Elements.forEach((data, e) => {
-    if (!data.wasPlaying) return;
+    if (!data.wasPlaying || pruneDead(e)) return;
     // Pause foreground media normally.
     if (shouldPlay === false) e.pause();
     normalPlayback(e);
@@ -465,21 +457,19 @@ function checkShadow(DOM = document, report = true) {
     documentPictureInPicture.window
   )
     checkShadow(documentPictureInPicture.window.document, report);
-  [...DOM.querySelectorAll('*')].map((e) => {
+  for (const e of DOM.querySelectorAll('*')) {
     let shadowDOM = shadow(e);
     if (shadowDOM !== null) {
       checkShadow(shadowDOM, report);
       addListener(shadowDOM);
-      [...shadowDOM.querySelectorAll('audio, video')].map((e) => {
-        if (!isPaused(e)) {
-          if (validMedia(e)) {
-            addMedia(e);
-            if (report) onPlay(e);
-          }
+      for (const m of shadowDOM.querySelectorAll('audio, video')) {
+        if (!isPaused(m) && validMedia(m)) {
+          addMedia(m);
+          if (report) onPlay(m);
         }
-      });
+      }
     }
-  });
+  }
 }
 
 function checkDOM() {

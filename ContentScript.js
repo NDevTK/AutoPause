@@ -46,6 +46,7 @@ if (window.documentPictureInPicture)
       event.window.addEventListener(
         'pagehide',
         () => {
+          send('documentPiPClose');
           // Give the page's pagehide handlers a chance to move media back to the opener.
           setTimeout(() => {
             let removed = false;
@@ -505,6 +506,7 @@ function send(message, body = '', duration) {
 window.addEventListener(
   'pagehide',
   () => {
+    if (window.documentPictureInPicture) send('documentPiPClose');
     send('pause');
   },
   {

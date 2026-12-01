@@ -13,7 +13,8 @@ const setItems = [
   'mutedTabs',
   'ignoredTabs',
   'mutedMedia',
-  'legacyMedia'
+  'legacyMedia',
+  'audiblePiP'
 ];
 
 var options = {};
@@ -28,6 +29,7 @@ state.mutedTabs = new Set(); // Tab IDs of all muted media.
 state.ignoredTabs = new Set();
 state.mutedMedia = new Set(); // Tab IDs of resumable muted media.
 state.legacyMedia = new Set(); // Tab IDs of old media.
+state.audiblePiP = new Set(); // Opener tab IDs whose documentPictureInPicture tab is audible.
 state.autoPauseWindow = null;
 state.locked = false;
 
@@ -175,12 +177,17 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       break;
     case 'documentPiPAudible':
       // Security: Can be faked by the website, but onPlay still applies denyPlay to this tab.
-      if (!state.media.has(sender.tab.id)) break;
       if (message.body === true) {
-        onPlay({...sender.tab, audible: true});
-      } else if (message.body === false && !sender.tab.audible) {
-        onPause(sender.tab.id);
+        state.audiblePiP.add(sender.tab.id);
+        if (state.media.has(sender.tab.id)) onPlay(sender.tab);
+      } else if (message.body === false) {
+        state.audiblePiP.delete(sender.tab.id);
+        if (state.media.has(sender.tab.id) && !sender.tab.audible)
+          onPause(sender.tab.id);
       }
+      break;
+    case 'documentPiPClose':
+      state.audiblePiP.delete(sender.tab.id);
       break;
   }
   save();
@@ -192,6 +199,7 @@ chrome.tabs.onReplaced.addListener(async (newId, oldId) => {
     state.ignoredTabs.add(newId);
     state.ignoredTabs.delete(oldId);
   }
+  state.audiblePiP.delete(oldId);
   remove(oldId);
   save();
 });
@@ -232,7 +240,7 @@ function onPlay(tab, id = '', userActivation = false) {
     }
   }
   // Pause all other media.
-  if (tab.audible) pauseOther(tab.id);
+  if (tab.audible || state.audiblePiP.has(tab.id)) pauseOther(tab.id);
   save();
 }
 
@@ -488,6 +496,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   await initializationCompletePromise;
   setTimeout(() => {
     state.ignoredTabs.delete(tabId);
+    state.audiblePiP.delete(tabId);
     remove(tabId);
     save();
   }, 200);
@@ -524,6 +533,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     return;
   if (state.ignoredTabs.has(tabId)) return;
   if (changeInfo.discarded) {
+    state.audiblePiP.delete(tabId);
     return remove(tabId);
   }
   if (hasProperty(changeInfo, 'mutedInfo')) {
@@ -576,7 +586,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     if (
       tabId === state.mediaPlaying &&
       state.media.has(tabId) &&
-      (await send(tabId, 'documentPiPPlaying')) === 'true'
+      (state.audiblePiP.has(tabId) ||
+        (await send(tabId, 'documentPiPPlaying')) === 'true')
     )
       return;
     onPause(tabId);

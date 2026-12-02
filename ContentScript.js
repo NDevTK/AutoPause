@@ -5,6 +5,12 @@ var Targets = new WeakSet();
 
 var Elements = new Map();
 
+var MicTracks = new Map();
+
+var hasMic = false;
+
+var AudioContexts = new Map();
+
 var hasDocumentPiP = Boolean(
   window === window.top && window.documentPictureInPicture?.window
 );
@@ -25,11 +31,24 @@ if (window === window.top && window.documentPictureInPicture)
           passive: true
         }
       );
+      event.window.addEventListener('autopauseextension-mic', onMicHandoff, {
+        capture: true,
+        passive: true
+      });
+      event.window.addEventListener(
+        'autopauseextension-webaudio',
+        onWebAudioHandoff,
+        {
+          capture: true,
+          passive: true
+        }
+      );
       // The documentPictureInPicture window can be audible instead of this tab; its content script fires these.
       event.window.addEventListener(
         'autopauseextension-audible',
         () => {
           checkShadow(pipDoc);
+          activateWebAudio();
           send('documentPiPAudible', true);
         },
         {
@@ -39,7 +58,10 @@ if (window === window.top && window.documentPictureInPicture)
       );
       event.window.addEventListener(
         'autopauseextension-inaudible',
-        () => send('documentPiPAudible', false),
+        () => {
+          deactivateSilentWebAudio();
+          send('documentPiPAudible', false);
+        },
         {
           capture: true,
           passive: true
@@ -66,6 +88,10 @@ if (window === window.top && window.documentPictureInPicture)
                 removed = true;
               }
             });
+            AudioContexts.forEach((data, ctx) => {
+              if (pruneDeadAudioCtx(ctx) && data.active) removed = true;
+            });
+            syncMic();
             if (removed && !isPlaying()) send('pause');
           }, 100);
         },
@@ -83,6 +109,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     [
       'toggleFastPlayback',
       'Rewind',
+      'Forward',
       'next',
       'previous',
       'pause',
@@ -100,6 +127,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       break;
     case 'Rewind':
       Rewind();
+      break;
+    case 'Forward':
+      Forward();
       break;
     case 'allowplayback':
       resume(false);
@@ -120,12 +150,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       break;
     case 'audible':
       checkShadow();
+      activateWebAudio();
+      break;
+    case 'inaudible':
+      deactivateSilentWebAudio();
       break;
     case 'hidden':
       checkVisibility();
       break;
     case 'isplaying':
       if (!isPlaying()) break;
+      sendResponse('true');
+      break;
+    case 'hasMic':
+      syncMic();
+      if (!hasMic) break;
       sendResponse('true');
       break;
     case 'documentPiP':
@@ -149,6 +188,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'new':
       checkShadow();
       checkDOM();
+      notifyRunningWebAudio();
+      syncMic();
       break;
   }
 });
@@ -156,7 +197,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 function isPlaying() {
   checkShadow();
   const audibleElements = [...Elements].filter((e, data) => !isMuted(e[0]));
-  return audibleElements.length !== 0;
+  if (audibleElements.length !== 0) return true;
+  for (const [ctx, data] of AudioContexts) {
+    if (pruneDeadAudioCtx(ctx)) continue;
+    if (
+      data.active &&
+      (data.wasPlaying || getAudioCtxState(ctx, data.win) === 'running')
+    )
+      return true;
+  }
+  return false;
 }
 
 function isPaused(e) {
@@ -211,6 +261,23 @@ function Rewind() {
   });
 }
 
+// Controlled by global forward shortcut
+function Forward() {
+  Elements.forEach((data, e) => {
+    if (isPaused(e)) return;
+    if (isFinite(e.duration)) {
+      e.currentTime = Math.min(e.currentTime + 30, e.duration);
+    } else if (e.seekable?.length > 0) {
+      e.currentTime = Math.min(
+        e.currentTime + 30,
+        e.seekable.end(e.seekable.length - 1)
+      );
+    } else {
+      e.currentTime += 30;
+    }
+  });
+}
+
 function onPlay(e) {
   let data = Elements.get(e);
   if (isMuted(e)) {
@@ -241,6 +308,35 @@ var pausedGetter = Object.getOwnPropertyDescriptor(
   'paused'
 ).get;
 
+var trackKindGetter = window.MediaStreamTrack
+  ? Object.getOwnPropertyDescriptor(MediaStreamTrack.prototype, 'kind')?.get
+  : null;
+var trackStateGetter = window.MediaStreamTrack
+  ? Object.getOwnPropertyDescriptor(MediaStreamTrack.prototype, 'readyState')
+      ?.get
+  : null;
+var trackGetSettings = window.MediaStreamTrack?.prototype?.getSettings;
+var mediaDevicesObj = navigator.mediaDevices;
+var enumerateDevicesFn = window.MediaDevices?.prototype?.enumerateDevices;
+var permissionsObj = navigator.permissions;
+var permissionsQueryFn = window.Permissions?.prototype?.query;
+
+var audioCtxProto = (
+  window.BaseAudioContext ||
+  window.AudioContext ||
+  window.webkitAudioContext
+)?.prototype;
+var audioCtxStateGetter = audioCtxProto
+  ? Object.getOwnPropertyDescriptor(audioCtxProto, 'state')?.get
+  : null;
+var realAudioCtxProto = (window.AudioContext || window.webkitAudioContext)
+  ?.prototype;
+var audioCtxSuspend = realAudioCtxProto?.suspend || audioCtxProto?.suspend;
+var audioCtxResume = realAudioCtxProto?.resume || audioCtxProto?.resume;
+var audioCtxLatencyGetter = realAudioCtxProto
+  ? Object.getOwnPropertyDescriptor(realAudioCtxProto, 'baseLatency')?.get
+  : null;
+
 function isMediaElement(e) {
   try {
     pausedGetter.call(e);
@@ -248,6 +344,50 @@ function isMediaElement(e) {
   } catch {
     return false;
   }
+}
+
+function isLiveAudioTrack(t, win) {
+  try {
+    if (win?.closed) return false;
+    return (
+      trackKindGetter?.call(t) === 'audio' &&
+      trackStateGetter?.call(t) === 'live'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isAudioContext(ctx) {
+  if (isDocumentPiP()) return false;
+  try {
+    return (
+      typeof audioCtxStateGetter?.call(ctx) === 'string' &&
+      typeof audioCtxLatencyGetter?.call(ctx) === 'number'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getAudioCtxState(ctx, win) {
+  try {
+    if (win?.closed) return 'closed';
+    return audioCtxStateGetter?.call(ctx) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function pruneDeadAudioCtx(ctx) {
+  const data = AudioContexts.get(ctx);
+  const st = getAudioCtxState(ctx, data?.win);
+  if (st && st !== 'closed') return false;
+  try {
+    data?.controller?.abort();
+  } catch {}
+  AudioContexts.delete(ctx);
+  return true;
 }
 
 function isDocumentPiP() {
@@ -398,7 +538,161 @@ function onMediaHandoff(event) {
   if (validMedia(e)) addListener(e);
 }
 
+function syncMic(activation) {
+  for (const [t, win] of MicTracks) {
+    if (!isLiveAudioTrack(t, win)) MicTracks.delete(t);
+  }
+  const active = MicTracks.size > 0;
+  if (active !== hasMic) {
+    hasMic = active;
+    send(active ? 'micStart' : 'micStop', '', undefined, activation);
+  }
+}
+
+async function onMicHandoff(event) {
+  if (isDocumentPiP()) return;
+  const t = event.relatedTarget;
+  const win = event.currentTarget;
+  if (!isLiveAudioTrack(t, win) || MicTracks.has(t)) {
+    syncMic();
+    return;
+  }
+  const activation = navigator.userActivation.isActive;
+  let deviceId;
+  try {
+    deviceId = trackGetSettings?.call(t)?.deviceId;
+  } catch {}
+  if (
+    typeof deviceId !== 'string' ||
+    deviceId.length === 0 ||
+    !mediaDevicesObj ||
+    !enumerateDevicesFn
+  )
+    return;
+  try {
+    if (permissionsObj && permissionsQueryFn) {
+      const perm = await permissionsQueryFn.call(permissionsObj, {
+        name: 'microphone'
+      });
+      if (perm?.state === 'denied') return;
+    }
+    const devices = await enumerateDevicesFn.call(mediaDevicesObj);
+    if (
+      !devices.some((d) => d.kind === 'audioinput' && d.deviceId === deviceId)
+    )
+      return;
+  } catch {
+    return;
+  }
+  if (!isLiveAudioTrack(t, win) || MicTracks.has(t)) {
+    syncMic();
+    return;
+  }
+  MicTracks.set(t, win);
+  t.addEventListener('ended', () => syncMic(), {once: true, passive: true});
+  syncMic(activation);
+}
+
+function syncAudioContext(ctx, data, ev) {
+  const nextState = getAudioCtxState(ctx, data.win);
+  if (!nextState || nextState === 'closed') {
+    data.controller.abort();
+    AudioContexts.delete(ctx);
+    if (data.active && !isPlaying()) send('pause');
+  } else if (nextState === 'suspended') {
+    if (data.wasPlaying || data.suspending > 0) {
+      ev?.stopImmediatePropagation();
+    } else if (data.active) {
+      data.active = false;
+      if (!isPlaying()) send('pause');
+    }
+  } else if (nextState === 'running') {
+    if (data.wasPlaying || data.active) {
+      data.wasPlaying = false;
+      data.active = true;
+      send('play');
+    } else if (Elements.size === 0) {
+      send('webaudio');
+    }
+  }
+}
+
+function onWebAudioHandoff(event) {
+  const ctx = event.relatedTarget;
+  const win = event.currentTarget;
+  if (!isAudioContext(ctx)) return;
+  if (AudioContexts.has(ctx)) {
+    syncAudioContext(ctx, AudioContexts.get(ctx));
+    return;
+  }
+  const st = getAudioCtxState(ctx, win);
+  if (!st || st === 'closed') return;
+  const controller = new AbortController();
+  const data = {
+    active: false,
+    wasPlaying: false,
+    suspending: 0,
+    controller,
+    win
+  };
+  AudioContexts.set(ctx, data);
+  ctx.addEventListener(
+    'statechange',
+    (ev) => {
+      syncAudioContext(ctx, data, ev);
+    },
+    {signal: controller.signal, capture: true}
+  );
+  if (st === 'running' && Elements.size === 0) send('webaudio');
+}
+
+function notifyRunningWebAudio() {
+  if (Elements.size > 0) return;
+  for (const [ctx, data] of AudioContexts) {
+    if (pruneDeadAudioCtx(ctx)) continue;
+    if (getAudioCtxState(ctx, data.win) === 'running') {
+      send('webaudio');
+      return;
+    }
+  }
+}
+
+function activateWebAudio() {
+  if (Elements.size > 0) return;
+  let activated = false;
+  AudioContexts.forEach((data, ctx) => {
+    if (pruneDeadAudioCtx(ctx)) return;
+    if (getAudioCtxState(ctx, data.win) === 'running') {
+      data.active = true;
+      activated = true;
+    }
+  });
+  if (activated) send('play');
+}
+
+function deactivateSilentWebAudio() {
+  let changed = false;
+  AudioContexts.forEach((data, ctx) => {
+    if (pruneDeadAudioCtx(ctx)) return;
+    if (data.active && !data.wasPlaying && data.suspending === 0) {
+      data.active = false;
+      changed = true;
+    }
+  });
+  if (changed && !isPlaying()) send('pause');
+}
+
 window.addEventListener('autopauseextension-media', onMediaHandoff, {
+  capture: true,
+  passive: true
+});
+
+window.addEventListener('autopauseextension-mic', onMicHandoff, {
+  capture: true,
+  passive: true
+});
+
+window.addEventListener('autopauseextension-webaudio', onWebAudioHandoff, {
   capture: true,
   passive: true
 });
@@ -443,6 +737,18 @@ async function pause() {
     if (isPaused(e)) return;
     pauseElement(e, data);
   });
+  AudioContexts.forEach((data, ctx) => {
+    if (pruneDeadAudioCtx(ctx) || !data.active) return;
+    if (getAudioCtxState(ctx, data.win) === 'running') {
+      data.wasPlaying = true;
+      data.suspending++;
+      Promise.resolve(audioCtxSuspend?.call(ctx))
+        .catch(() => {})
+        .finally(() => {
+          data.suspending--;
+        });
+    }
+  });
 }
 
 async function resume(shouldPlay) {
@@ -451,6 +757,15 @@ async function resume(shouldPlay) {
     // Pause foreground media normally.
     if (shouldPlay === false) e.pause();
     normalPlayback(e);
+  });
+  AudioContexts.forEach((data, ctx) => {
+    if (!data.wasPlaying || pruneDeadAudioCtx(ctx)) return;
+    data.wasPlaying = false;
+    if (shouldPlay === false) {
+      data.active = false;
+      return;
+    }
+    Promise.resolve(audioCtxResume?.call(ctx)).catch(() => {});
   });
 }
 
@@ -489,11 +804,14 @@ function checkDOM() {
   }
 }
 
-function send(message, body = '', duration) {
+function send(message, body = '', duration, activation) {
   const msg = {
     type: message,
     body: body,
-    userActivation: navigator.userActivation.isActive
+    userActivation:
+      typeof activation === 'boolean'
+        ? activation
+        : navigator.userActivation.isActive
   };
   if (duration !== undefined) msg.duration = duration;
   chrome.runtime.sendMessage(msg);
@@ -505,6 +823,11 @@ window.addEventListener(
     if (hasDocumentPiP || window.documentPictureInPicture?.window) {
       hasDocumentPiP = false;
       send('documentPiPClose');
+    }
+    if (hasMic) {
+      hasMic = false;
+      MicTracks.clear();
+      send('micStop');
     }
     send('pause');
   },

@@ -17,12 +17,23 @@ const supported = [
   'checkidle',
   'resumelimit',
   'allowactive',
+  'pauseonmic',
+  'webaudio',
   'ask',
   'noauto'
 ];
 
 var userinput = document.getElementById('userinput');
 var exclude = document.getElementById('exclude');
+var excludeList = [];
+var currentSitePattern = null;
+var currentTab = null;
+var sessionState = {
+  ignoredTabs: [],
+  backgroundaudio: [],
+  autoPauseWindow: null,
+  manualPaused: false
+};
 
 // User presses enter
 window.addEventListener('keyup', (event) => {
@@ -32,8 +43,38 @@ window.addEventListener('keyup', (event) => {
   }
 });
 
+document.getElementById('savepermissions').addEventListener('click', () => {
+  permissionUpdate();
+});
+
 chrome.permissions.onAdded.addListener(getPermissions);
 chrome.permissions.onRemoved.addListener(getPermissions);
+
+function syncSiteExcludeCheckbox() {
+  if (!currentSitePattern) return;
+  const siteExclude = document.getElementById('siteexclude');
+  if (siteExclude)
+    siteExclude.checked = excludeList.includes(currentSitePattern);
+}
+
+function syncTabContext() {
+  document.getElementById('manualpause').checked = Boolean(
+    sessionState.manualPaused
+  );
+  if (!currentTab) return;
+  document.getElementById('tabignore').checked = Array.isArray(
+    sessionState.ignoredTabs
+  )
+    ? sessionState.ignoredTabs.includes(currentTab.id)
+    : false;
+  document.getElementById('tabbackground').checked = Array.isArray(
+    sessionState.backgroundaudio
+  )
+    ? sessionState.backgroundaudio.includes(currentTab.id)
+    : false;
+  document.getElementById('winautopause').checked =
+    sessionState.autoPauseWindow === currentTab.windowId;
+}
 
 // Security: chrome.storage.sync is not safe from website content scripts.
 chrome.storage.sync.get(['options', 'exclude'], (result) => {
@@ -42,11 +83,33 @@ chrome.storage.sync.get(['options', 'exclude'], (result) => {
     applyChanges();
   }
   if (Array.isArray(result.exclude)) {
-    exclude.value = result.exclude.join(' ');
+    excludeList = result.exclude;
+    exclude.value = excludeList.join(' ');
+    syncSiteExcludeCheckbox();
   }
 });
 
 chrome.storage.onChanged.addListener((result, areaName) => {
+  if (areaName === 'session') {
+    if (
+      typeof result.state === 'object' &&
+      result.state !== null &&
+      typeof result.state.newValue === 'object' &&
+      result.state.newValue !== null
+    ) {
+      sessionState = Object.assign(
+        {
+          ignoredTabs: [],
+          backgroundaudio: [],
+          autoPauseWindow: null,
+          manualPaused: false
+        },
+        result.state.newValue
+      );
+      syncTabContext();
+    }
+    return;
+  }
   // Security: onChanged fires for every storage area, settings only live in sync.
   if (areaName !== 'sync') return;
   if (
@@ -63,9 +126,113 @@ chrome.storage.onChanged.addListener((result, areaName) => {
     result.exclude !== null &&
     Array.isArray(result.exclude.newValue)
   ) {
-    exclude.value = result.exclude.newValue.join(' ');
+    excludeList = result.exclude.newValue;
+    exclude.value = excludeList.join(' ');
+    syncSiteExcludeCheckbox();
   }
 });
+
+if (new URLSearchParams(location.search).has('popup')) {
+  document.documentElement.classList.add('popup');
+  const tabContext = document.getElementById('tabcontext');
+  const manualPause = document.getElementById('manualpause');
+  const openOptions = document.getElementById('openoptions');
+  tabContext.hidden = false;
+
+  manualPause.onclick = () => {
+    chrome.runtime.sendMessage({
+      type: 'manualpause',
+      enabled: manualPause.checked
+    });
+  };
+
+  openOptions.addEventListener('click', () => {
+    chrome.runtime.openOptionsPage();
+    window.close();
+  });
+
+  chrome.storage.session.get('state', (result) => {
+    if (typeof result.state === 'object' && result.state !== null) {
+      sessionState = Object.assign(sessionState, result.state);
+      syncTabContext();
+    }
+  });
+
+  chrome.tabs.query({active: true, currentWindow: true}, ([tab]) => {
+    if (!tab || typeof tab.id !== 'number') {
+      document.getElementById('tabcontrols').hidden = true;
+      return;
+    }
+    currentTab = tab;
+    const tabIgnore = document.getElementById('tabignore');
+    const tabBackground = document.getElementById('tabbackground');
+    const winAutoPause = document.getElementById('winautopause');
+    syncTabContext();
+
+    tabIgnore.onclick = () => {
+      chrome.runtime.sendMessage({
+        type: 'ignoretab',
+        tabId: tab.id,
+        enabled: tabIgnore.checked
+      });
+    };
+
+    tabBackground.onclick = () => {
+      chrome.runtime.sendMessage({
+        type: 'backgroundaudio',
+        tabId: tab.id,
+        enabled: tabBackground.checked
+      });
+    };
+
+    winAutoPause.onclick = () => {
+      chrome.runtime.sendMessage({
+        type: 'autopausewindow',
+        windowId: tab.windowId,
+        enabled: winAutoPause.checked
+      });
+    };
+
+    if (typeof tab.url === 'string' && /^https?:\/\//.test(tab.url)) {
+      try {
+        const origin = new URL(tab.url).origin;
+        currentSitePattern = origin + '/*';
+        const siteExcludeRow = document.getElementById('siteexcluderow');
+        const siteExcludeLabel = document.getElementById('siteexcludelabel');
+        const siteExclude = document.getElementById('siteexclude');
+        siteExcludeLabel.textContent = 'Exclude ' + origin;
+        siteExcludeRow.hidden = false;
+        syncSiteExcludeCheckbox();
+        siteExclude.onclick = () => {
+          if (siteExclude.checked) {
+            if (!excludeList.includes(currentSitePattern))
+              excludeList = excludeList.concat(currentSitePattern);
+          } else {
+            excludeList = excludeList.filter((p) => p !== currentSitePattern);
+          }
+          exclude.value = excludeList.join(' ');
+          chrome.storage.sync.set({exclude: excludeList});
+        };
+      } catch {}
+    } else if (
+      !tab.url &&
+      typeof chrome.permissions?.addHostAccessRequest === 'function'
+    ) {
+      const requestAccess = document.getElementById('requestaccess');
+      requestAccess.hidden = false;
+      requestAccess.onclick = () => {
+        chrome.permissions
+          .addHostAccessRequest({tabId: tab.id})
+          .then(() => {
+            window.close();
+          })
+          .catch(() => {
+            requestAccess.hidden = true;
+          });
+      };
+    }
+  });
+}
 
 function applyChanges() {
   supported.forEach((id) => {
@@ -181,6 +348,8 @@ async function permissionUpdate() {
   const newExclude = exclude.value
     .split(' ')
     .filter((domain) => domain === '<all_urls>' || regex.test(domain));
+  excludeList = newExclude;
   chrome.storage.sync.set({exclude: newExclude});
   exclude.value = newExclude.join(' ');
+  syncSiteExcludeCheckbox();
 }

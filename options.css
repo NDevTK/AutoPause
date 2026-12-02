@@ -1,12 +1,169 @@
 html,
 body {
-  color: white;
+  margin: 0;
+  color: #f0f4f8;
   background-color: #1b262c;
-  min-height: 10rem;
-  max-width: 50rem;
-  overflow-y: hidden;
+  font-family:
+    system-ui,
+    -apple-system,
+    Segoe UI,
+    Roboto,
+    sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-y: auto;
+}
+
+body {
+  padding: 12px;
+  max-width: 44rem;
+  margin: 0 auto;
+  box-sizing: border-box;
+}
+
+html.popup body {
+  width: 23rem;
+  max-width: 100%;
+  padding: 10px;
+}
+
+html.popup #fullsettings {
+  display: none;
+}
+
+.card {
+  background-color: #223038;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+
+html.popup .card {
+  margin-bottom: 0;
+}
+
+h1,
+h2 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.subtitle {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  color: #b8c7d1;
+}
+
+.hint {
+  display: block;
+  font-size: 12px;
+  color: #9fb3c0;
+}
+
+.field {
+  display: block;
+  margin-bottom: 10px;
+}
+
+.field span {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #d5e1e8;
+}
+
+#userinput,
+#exclude,
+#shortcuts input {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background-color: #162025;
+  color: #ffffff;
+  font-size: 13px;
+}
+
+#shortcuts input {
+  width: 10rem;
+  margin: 3px 0;
+}
+
+#userinput:focus,
+#exclude:focus,
+#shortcuts input:focus {
+  outline: 2px solid #3282b8;
+  border-color: transparent;
 }
 
 #userinput:invalid {
-  border-color: red;
+  border-color: #ff6b6b;
+}
+
+.option-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.option-row:last-child {
+  border-bottom: none;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.option-row label {
+  flex: 1;
+  cursor: pointer;
+}
+
+.option-row input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  accent-color: #3282b8;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+button {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background-color: #3282b8;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button:hover {
+  background-color: #3d92cc;
+}
+
+button.secondary {
+  background-color: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+button.secondary:hover {
+  background-color: rgba(255, 255, 255, 0.14);
 }

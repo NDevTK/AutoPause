@@ -3,7 +3,7 @@
   "version": "2.9.1",
   "description": "Pause other audio and video sources if audio is playing on the active tab with automatic resume",
   "content_security_policy": {
-    "extension_pages": "default-src 'none'; script-src 'self'; frame-ancestors 'none'; form-action 'none'; upgrade-insecure-requests; block-all-mixed-content"
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; form-action 'none'; upgrade-insecure-requests; block-all-mixed-content"
   },
   "cross_origin_embedder_policy": {
     "value": "require-corp"
@@ -32,6 +32,9 @@
     "Rewind": {
       "description": "Rewind"
     },
+    "Forward": {
+      "description": "Skip forward"
+    },
     "pauseoninactive": {
       "suggested_key": {
         "default": "Alt+I",
@@ -47,7 +50,7 @@
       "description": "Set tab to play when nothing else is"
     },
     "togglePlayback": {
-      "description": "Toggle media playback"
+      "description": "Pause and block all media playback until toggled again"
     },
     "next": {
       "description": "Go to end of media"

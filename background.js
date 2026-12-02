@@ -6,6 +6,7 @@ const resumelimit = 5;
 const shortMediaDuration = 3; // seconds
 const shortMediaDebounce = 5000; // ms, for tabs without content script access
 const pendingAudible = new Map();
+let focusTimer = null;
 const setItems = [
   'media',
   'backgroundaudio',
@@ -173,6 +174,10 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       break;
     case 'tabFocus':
       // Security: Verify the action is actually a real tab activation (documentPictureInPicture)
+      if (focusTimer !== null) {
+        clearTimeout(focusTimer);
+        focusTimer = null;
+      }
       tabChange(sender.tab);
       break;
     case 'documentPiPAudible':
@@ -318,21 +323,32 @@ function getResumeTab(exclude) {
 // User may have multiple windows open.
 chrome.windows.onFocusChanged.addListener(async (id) => {
   await initializationCompletePromise;
+  if (focusTimer !== null) {
+    clearTimeout(focusTimer);
+    focusTimer = null;
+  }
   if (id === chrome.windows.WINDOW_ID_NONE) return;
   if (state.autoPauseWindow !== null && state.autoPauseWindow !== id) return;
-  setTimeout(() => {
-    chrome.tabs.query(
-      {
-        active: true,
-        currentWindow: true
-      },
-      (tabs) => {
-        if (tabs.length === 1) {
-          tabChange(tabs[0]);
-          save();
-        }
-      }
-    );
+  focusTimer = setTimeout(async () => {
+    focusTimer = null;
+    try {
+      const win = await chrome.windows.get(id);
+      if (!win.focused) return;
+    } catch {
+      return;
+    }
+    const tabs = await chrome.tabs.query({
+      active: true,
+      windowId: id
+    });
+    if (tabs.length !== 1) return;
+    if (
+      state.activeTab !== null &&
+      (await send(state.activeTab, 'documentPiPFocused')) === 'true'
+    )
+      return;
+    await tabChange(tabs[0]);
+    save();
   }, 200);
 });
 

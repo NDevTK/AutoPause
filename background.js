@@ -174,10 +174,6 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       break;
     case 'tabFocus':
       // Security: Verify the action is actually a real tab activation (documentPictureInPicture)
-      if (focusTimer !== null) {
-        clearTimeout(focusTimer);
-        focusTimer = null;
-      }
       tabChange(sender.tab);
       break;
     case 'documentPiPAudible':
@@ -279,6 +275,11 @@ async function tabChange(tab) {
   if (seq < tabChangeApplied) return;
   tabChangeApplied = seq;
 
+  if (focusTimer !== null) {
+    clearTimeout(focusTimer);
+    focusTimer = null;
+  }
+
   state.activeTab = tab.id;
   save();
 
@@ -331,24 +332,16 @@ chrome.windows.onFocusChanged.addListener(async (id) => {
   if (state.autoPauseWindow !== null && state.autoPauseWindow !== id) return;
   focusTimer = setTimeout(async () => {
     focusTimer = null;
+    const seq = tabChangeSeq;
     try {
-      const win = await chrome.windows.get(id);
-      if (!win.focused) return;
-    } catch {
-      return;
-    }
-    const tabs = await chrome.tabs.query({
-      active: true,
-      windowId: id
-    });
-    if (tabs.length !== 1) return;
-    if (
-      state.activeTab !== null &&
-      (await send(state.activeTab, 'documentPiPFocused')) === 'true'
-    )
-      return;
-    await tabChange(tabs[0]);
-    save();
+      const win = await chrome.windows.get(id, {populate: true});
+      if (!win.focused || seq !== tabChangeSeq) return;
+      const tab = win.tabs?.find((t) => t.active);
+      if (tab) {
+        await tabChange(tab);
+        save();
+      }
+    } catch {}
   }, 200);
 });
 

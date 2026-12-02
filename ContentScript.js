@@ -126,12 +126,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!isDocumentPiP()) break;
       sendResponse('true');
       break;
-    case 'documentPiPFocused':
-      try {
-        if (window.documentPictureInPicture?.window?.document.hasFocus())
-          sendResponse('true');
-      } catch {}
-      break;
     case 'documentPiPAudible':
       if (!isDocumentPiP()) break;
       window.dispatchEvent(

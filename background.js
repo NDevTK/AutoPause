@@ -267,14 +267,6 @@ function getPiPTabId(openerId) {
   return null;
 }
 
-function hasOpenOrPendingPiP(openerId) {
-  if (getPiPTabId(openerId) !== null) return true;
-  for (const entry of pendingPiPTokens.values()) {
-    if (entry.openerId === openerId) return true;
-  }
-  return false;
-}
-
 function isValidPiPToken(token) {
   return typeof token === 'string' && /^[0-9a-f]{32}$/.test(token);
 }
@@ -287,12 +279,13 @@ async function pairDocumentPiP(pipId, openerId) {
     }
   }
   state.pipOpeners.set(pipId, openerId);
-  let openerTab, pipTab;
+  let openerTab, pipTab, pipWin;
   try {
     [openerTab, pipTab] = await Promise.all([
       chrome.tabs.get(openerId),
       chrome.tabs.get(pipId)
     ]);
+    pipWin = await chrome.windows.get(pipTab.windowId);
   } catch {
     state.pipOpeners.delete(pipId);
     save();
@@ -307,11 +300,11 @@ async function pairDocumentPiP(pipId, openerId) {
     state.media.add(openerId);
     if (state.mediaPlaying === pipId) state.mediaPlaying = openerId;
   }
-  if (state.activeTab === pipId) {
+  if (state.activeTab === pipId || pipWin.focused) {
     await tabChange(openerTab);
   }
   if (pipTab.audible && allowed) {
-    handlePiPAudible(openerTab, true);
+    applyAudibleChange(openerTab, true, true);
   }
   save();
 }
@@ -323,8 +316,8 @@ async function recordPiPToken(token, role, tabId) {
     pendingPiPTokens.delete(oldest);
   }
   const entry = pendingPiPTokens.get(token) || {};
-  if (role === 'opener') entry.openerId = tabId;
-  else entry.pipId = tabId;
+  if (role === 'opener' && entry.openerId === undefined) entry.openerId = tabId;
+  else if (role === 'pip' && entry.pipId === undefined) entry.pipId = tabId;
   if (entry.openerId !== undefined && entry.pipId !== undefined) {
     clearTimeout(entry.timer);
     pendingPiPTokens.delete(token);
@@ -419,12 +412,6 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
     case 'pause':
       if (await isPlaying(senderTab.id)) break;
       remove(senderTab.id);
-      break;
-    case 'tabFocus':
-      // Security: Only allow top-frame openers with an open/opening documentPictureInPicture window.
-      if (sender.frameId === 0 && hasOpenOrPendingPiP(senderTab.id)) {
-        tabChange(senderTab);
-      }
       break;
     case 'micStart':
       if (hasProperty(options, 'pauseonmic') && !hasTabSharingState)
@@ -914,51 +901,60 @@ function remove(tabId) {
   onPause(tabId);
 }
 
-function handlePiPAudible(openerTab, audible) {
-  const openerId = openerTab.id;
+function applyAudibleChange(tab, audible, isPiP = false) {
+  const tabId = tab.id;
+  if (isPiP) {
+    if (audible) state.audiblePiP.add(tabId);
+    else state.audiblePiP.delete(tabId);
+  }
   if (audible) {
-    state.audiblePiP.add(openerId);
-    if ((state.locked || state.manualPaused) && state.media.has(openerId)) {
-      pause(openerId);
+    if ((state.locked || state.manualPaused) && state.media.has(tabId)) {
+      pause(tabId);
       return;
     }
-    const hadMedia = state.media.has(openerId);
-    // Allow the opener (and PiP subframes) to check shadow DOM and WebAudio.
-    send(openerId, 'audible', !hadMedia && hasProperty(options, 'webaudio'));
-    if (!hadMedia) {
-      state.otherTabs.add(openerId);
+    // If no play message was received from the content script, assume there's no permission.
+    if (!state.media.has(tabId)) {
+      // Allow the media to check its shadow DOM and WebAudio.
+      send(tabId, 'audible', hasProperty(options, 'webaudio'));
+      state.otherTabs.add(tabId);
+      if (!isPiP && hasProperty(options, 'ask'))
+        chrome.permissions.addHostAccessRequest({tabId: tabId});
+    } else if (isPiP) {
+      // Check documentPictureInPicture shadow DOM even when the opener already had media.
+      send(tabId, 'audible', false);
     }
-    if (hasProperty(options, 'ignoreshort') && state.otherTabs.has(openerId)) {
-      if (pendingAudible.has(openerId))
-        clearTimeout(pendingAudible.get(openerId));
+    // Debounce otherTabs when ignoreshort is enabled to filter notification sounds.
+    if (hasProperty(options, 'ignoreshort') && state.otherTabs.has(tabId)) {
+      if (pendingAudible.has(tabId)) clearTimeout(pendingAudible.get(tabId));
       pendingAudible.set(
-        openerId,
+        tabId,
         setTimeout(async () => {
-          pendingAudible.delete(openerId);
-          if (state.otherTabs.has(openerId)) {
+          pendingAudible.delete(tabId);
+          if (state.otherTabs.has(tabId)) {
             try {
-              onPlay(await chrome.tabs.get(openerId));
+              onPlay(await chrome.tabs.get(tabId));
             } catch {}
           }
         }, shortMediaDebounce)
       );
     } else {
-      onPlay(openerTab);
+      onPlay(tab);
     }
   } else {
-    state.audiblePiP.delete(openerId);
-    if (openerTab.audible) return;
-    if (pendingAudible.has(openerId)) {
-      clearTimeout(pendingAudible.get(openerId));
-      pendingAudible.delete(openerId);
+    // Moving media into documentPictureInPicture can make the opener tab inaudible while its PiP tab is audible (and vice versa).
+    if (isPiP ? tab.audible : state.audiblePiP.has(tabId)) return;
+    // Cancel pending debounce if tab stopped being audible.
+    if (pendingAudible.has(tabId)) {
+      clearTimeout(pendingAudible.get(tabId));
+      pendingAudible.delete(tabId);
     }
-    if (pendingWebAudio.has(openerId)) {
-      clearTimeout(pendingWebAudio.get(openerId));
-      pendingWebAudio.delete(openerId);
+    if (pendingWebAudio.has(tabId)) {
+      clearTimeout(pendingWebAudio.get(tabId));
+      pendingWebAudio.delete(tabId);
     }
-    state.otherTabs.delete(openerId);
-    if (state.media.has(openerId)) send(openerId, 'inaudible');
-    onPause(openerId);
+    state.otherTabs.delete(tabId);
+    if (state.media.has(tabId)) send(tabId, 'inaudible');
+    onPause(tabId);
   }
 }
 
@@ -968,45 +964,28 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   // documentPictureInPicture windows have their own windowId and can be their own audible tab;
   // their media is tracked under the opener tab.
   const openerId = state.pipOpeners.get(tabId);
-  if (openerId !== undefined) {
-    let openerTab;
+  const isPiP = openerId !== undefined;
+  if (isPiP) {
     try {
-      openerTab = await chrome.tabs.get(openerId);
+      tab = await chrome.tabs.get(openerId);
     } catch {
       state.pipOpeners.delete(tabId);
       save();
       return;
     }
-    if (
-      state.autoPauseWindow !== null &&
-      state.autoPauseWindow !== openerTab.windowId
-    )
-      return;
-    if (state.ignoredTabs.has(openerId)) return;
-    if (typeof changeInfo.sharingState?.microphone === 'boolean') {
-      if (changeInfo.sharingState.microphone) {
-        if (hasProperty(options, 'pauseonmic')) onMicStart(openerTab, true);
-      } else if (!openerTab.sharingState?.microphone) {
-        onMicStop(openerId);
-      }
-    }
-    if (hasProperty(changeInfo, 'audible')) {
-      handlePiPAudible(openerTab, changeInfo.audible);
-    }
-    save();
-    return;
-  }
-  if (
+    tabId = openerId;
+  } else if (
     hasProperty(changeInfo, 'audible') &&
     (!tab.url || tab.url === 'about:blank') &&
     !state.media.has(tabId) &&
     (await sendRaw(tabId, 'documentPiP')) === 'true'
-  )
+  ) {
     return;
+  }
   if (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
     return;
   if (state.ignoredTabs.has(tabId)) return;
-  if (changeInfo.discarded) {
+  if (!isPiP && changeInfo.discarded) {
     state.audiblePiP.delete(tabId);
     state.micTabs.delete(tabId);
     return remove(tabId);
@@ -1014,7 +993,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (typeof changeInfo.sharingState?.microphone === 'boolean') {
     if (changeInfo.sharingState.microphone) {
       if (hasProperty(options, 'pauseonmic')) onMicStart(tab, true);
-    } else {
+    } else if (!isPiP || !tab.sharingState?.microphone) {
       onMicStop(tabId);
     }
   }
@@ -1034,50 +1013,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       onPause(tabId);
     }
   }
-  save();
-  if (!hasProperty(changeInfo, 'audible')) return; // Bool that contains if audio is playing on tab.
-
-  if (changeInfo.audible) {
-    if ((state.locked || state.manualPaused) && state.media.has(tabId)) {
-      pause(tabId);
-      return;
-    }
-    // If no play message was received from the content script, assume there's no permission.
-    if (!state.media.has(tabId)) {
-      // Allow the media to check its shadow DOM.
-      send(tabId, 'audible', hasProperty(options, 'webaudio'));
-      state.otherTabs.add(tabId);
-      if (hasProperty(options, 'ask'))
-        chrome.permissions.addHostAccessRequest({tabId: tabId});
-    }
-    // Debounce otherTabs when ignoreshort is enabled to filter notification sounds.
-    if (hasProperty(options, 'ignoreshort') && state.otherTabs.has(tabId)) {
-      if (pendingAudible.has(tabId)) clearTimeout(pendingAudible.get(tabId));
-      pendingAudible.set(
-        tabId,
-        setTimeout(() => {
-          pendingAudible.delete(tabId);
-          if (state.otherTabs.has(tabId)) onPlay(tab);
-        }, shortMediaDebounce)
-      );
-    } else {
-      onPlay(tab);
-    }
-  } else {
-    // Cancel pending debounce if tab stopped being audible.
-    if (pendingAudible.has(tabId)) {
-      clearTimeout(pendingAudible.get(tabId));
-      pendingAudible.delete(tabId);
-    }
-    if (pendingWebAudio.has(tabId)) {
-      clearTimeout(pendingWebAudio.get(tabId));
-      pendingWebAudio.delete(tabId);
-    }
-    state.otherTabs.delete(tabId);
-    // Moving media into documentPictureInPicture can make the opener tab inaudible while its PiP tab is audible.
-    if (state.audiblePiP.has(tabId)) return;
-    if (state.media.has(tabId)) send(tabId, 'inaudible');
-    onPause(tabId);
+  if (hasProperty(changeInfo, 'audible')) {
+    applyAudibleChange(tab, changeInfo.audible, isPiP);
   }
   save();
 });

@@ -24,11 +24,13 @@ function randomPiPToken() {
 
 // Pair a newly opened documentPictureInPicture window with its opener tab at document_start before any page listener can exist.
 if (window.opener && window === window.top) {
+  const pipPairController = new AbortController();
   window.addEventListener(
     'autopauseextension-pip',
     (event) => {
       if (!isDocumentPiP()) return;
       event.stopImmediatePropagation();
+      pipPairController.abort();
       const token = messageDataGetter?.call(event);
       if (typeof token === 'string' && token.length === 32) {
         send('documentPiPWindow', token);
@@ -36,7 +38,8 @@ if (window.opener && window === window.top) {
     },
     {
       capture: true,
-      passive: true
+      passive: true,
+      signal: pipPairController.signal
     }
   );
 }
@@ -76,9 +79,6 @@ if (window === window.top && window.documentPictureInPicture)
             passive: true
           }
         );
-        event.window.addEventListener('focus', (e) => {
-          if (e.isTrusted) send('tabFocus');
-        });
         event.window.addEventListener(
           'pagehide',
           () => {
@@ -104,9 +104,6 @@ if (window === window.top && window.documentPictureInPicture)
           },
           {passive: true}
         );
-        // The documentPictureInPicture window takes focus when opened by the user, possibly before the listener above.
-        if (document.hasFocus() || event.window.document.hasFocus())
-          send('tabFocus');
       }
     },
     {capture: true}

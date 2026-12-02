@@ -329,15 +329,23 @@ autoComplete(userinput);
 autoComplete(exclude);
 
 async function permissionUpdate() {
-  const domains = userinput.value.split(' ');
   const regex = /^(https?|file|ftp|\*):\/\/(\*|\*\.[^*/]+|[^*/]+)\/.*$/;
+  const domains = userinput.value
+    .split(' ')
+    .filter((domain) => domain === '<all_urls>' || regex.test(domain));
 
-  const add = domains.filter(
-    (domain) => domain === '<all_urls>' || regex.test(domain)
-  );
+  const add = domains.filter((domain) => !permissions.includes(domain));
   const remove = permissions.filter(
     (permission) => !domains.includes(permission)
   );
+
+  const newExclude = exclude.value
+    .split(' ')
+    .filter((domain) => domain === '<all_urls>' || regex.test(domain));
+  excludeList = newExclude;
+  chrome.storage.sync.set({exclude: newExclude});
+  exclude.value = newExclude.join(' ');
+  syncSiteExcludeCheckbox();
 
   if (remove.length > 0) {
     chrome.permissions.remove(
@@ -360,12 +368,4 @@ async function permissionUpdate() {
       }
     );
   }
-
-  const newExclude = exclude.value
-    .split(' ')
-    .filter((domain) => domain === '<all_urls>' || regex.test(domain));
-  excludeList = newExclude;
-  chrome.storage.sync.set({exclude: newExclude});
-  exclude.value = newExclude.join(' ');
-  syncSiteExcludeCheckbox();
 }

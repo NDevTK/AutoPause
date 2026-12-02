@@ -120,7 +120,14 @@ h2 {
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
 }
 
-.option-row:last-child {
+.card
+  > .option-row:not(
+    :has(
+      ~ .option-row:not([hidden]),
+      ~ :not([hidden]) .option-row:not([hidden])
+    )
+  ),
+#chromeonly > .option-row:last-child {
   border-bottom: none;
 }
 

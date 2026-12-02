@@ -90,9 +90,18 @@ h2 {
   font-size: 13px;
 }
 
+#shortcuts label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
 #shortcuts input {
   width: 10rem;
-  margin: 3px 0;
+  flex-shrink: 0;
 }
 
 #userinput:focus,

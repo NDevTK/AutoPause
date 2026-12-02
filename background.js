@@ -117,7 +117,8 @@ chrome.storage.onChanged.addListener((result, areaName) => {
     }
     if (micChanged || webAudioChanged) {
       if (
-        (!hasProperty(prevOptions, 'pauseonmic') &&
+        (!hasTabSharingState &&
+          !hasProperty(prevOptions, 'pauseonmic') &&
           hasProperty(options, 'pauseonmic')) ||
         (!hasProperty(prevOptions, 'webaudio') &&
           hasProperty(options, 'webaudio'))
@@ -1119,6 +1120,9 @@ async function updateExtensionScripts() {
       async () => {
         if (isUrlExcluded(tab.url, unsupportedScripts)) return;
         await injectOptionalScripts(tab);
+        if (!hasTabSharingState && hasProperty(options, 'pauseonmic')) {
+          send(tab.id, 'syncMic');
+        }
         if (
           hasProperty(options, 'webaudio') &&
           tab.audible &&

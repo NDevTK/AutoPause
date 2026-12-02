@@ -166,6 +166,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!hasMic) break;
       sendResponse('true');
       break;
+    case 'syncMic':
+      syncMic();
+      if (hasMic) send('micStart', '', undefined, true);
+      break;
     case 'documentPiP':
       if (!isDocumentPiP()) break;
       sendResponse('true');
@@ -732,7 +736,9 @@ async function pause() {
       Promise.resolve(audioCtxSuspend?.call(ctx))
         .catch(() => {})
         .finally(() => {
-          data.suspending--;
+          setTimeout(() => {
+            data.suspending--;
+          }, 0);
         });
     }
   });

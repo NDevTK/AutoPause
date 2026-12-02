@@ -2,6 +2,7 @@
 /* global browser */
 var commands = [];
 var shortcuts = document.getElementById('shortcuts');
+var saveBtn = null;
 
 function commandsUpdate() {
   commands.forEach(async (command) => {
@@ -22,7 +23,7 @@ function commandsUpdate() {
 }
 
 window.addEventListener('keyup', (event) => {
-  if (event.keyCode === 13) {
+  if (event.key === 'Enter') {
     event.preventDefault();
     commandsUpdate();
   }
@@ -47,8 +48,24 @@ async function getCommands() {
     input.id = id;
     input.value = command.shortcut;
     label.appendChild(input);
-    shortcuts.appendChild(label);
-    const br = document.createElement('br');
-    shortcuts.appendChild(br);
+    if (saveBtn) {
+      shortcuts.insertBefore(label, saveBtn);
+    } else {
+      shortcuts.appendChild(label);
+    }
   });
+  if (!saveBtn) {
+    saveBtn = document.createElement('div');
+    saveBtn.className = 'actions';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.innerText = 'Save shortcuts';
+    btn.addEventListener('click', commandsUpdate);
+    const hint = document.createElement('span');
+    hint.className = 'hint';
+    hint.innerText = 'Or press Enter after editing';
+    saveBtn.appendChild(btn);
+    saveBtn.appendChild(hint);
+    shortcuts.appendChild(saveBtn);
+  }
 }

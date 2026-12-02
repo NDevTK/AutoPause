@@ -28,6 +28,8 @@ var exclude = document.getElementById('exclude');
 var excludeList = [];
 var currentSitePattern = null;
 var currentTab = null;
+var canRequestAccess = false;
+const isPopup = new URLSearchParams(location.search).has('popup');
 var sessionState = {
   ignoredTabs: [],
   backgroundaudio: [],
@@ -55,6 +57,13 @@ function syncSiteExcludeCheckbox() {
   const siteExclude = document.getElementById('siteexclude');
   if (siteExclude)
     siteExclude.checked = excludeList.includes(currentSitePattern);
+}
+
+function syncRequestAccessVisibility() {
+  const requestAccess = document.getElementById('requestaccess');
+  if (requestAccess)
+    requestAccess.hidden =
+      !canRequestAccess || hasProperty(options, 'nopermission');
 }
 
 function syncTabContext() {
@@ -92,6 +101,7 @@ chrome.storage.sync.get(['options', 'exclude'], (result) => {
 chrome.storage.onChanged.addListener((result, areaName) => {
   if (areaName === 'session') {
     if (
+      isPopup &&
       typeof result.state === 'object' &&
       result.state !== null &&
       typeof result.state.newValue === 'object' &&
@@ -132,7 +142,7 @@ chrome.storage.onChanged.addListener((result, areaName) => {
   }
 });
 
-if (new URLSearchParams(location.search).has('popup')) {
+if (isPopup) {
   document.documentElement.classList.add('popup');
   const tabContext = document.getElementById('tabcontext');
   const manualPause = document.getElementById('manualpause');
@@ -218,8 +228,9 @@ if (new URLSearchParams(location.search).has('popup')) {
       !tab.url &&
       typeof chrome.permissions?.addHostAccessRequest === 'function'
     ) {
+      canRequestAccess = true;
       const requestAccess = document.getElementById('requestaccess');
-      requestAccess.hidden = false;
+      syncRequestAccessVisibility();
       requestAccess.onclick = () => {
         chrome.permissions
           .addHostAccessRequest({tabId: tab.id})
@@ -227,7 +238,8 @@ if (new URLSearchParams(location.search).has('popup')) {
             window.close();
           })
           .catch(() => {
-            requestAccess.hidden = true;
+            canRequestAccess = false;
+            syncRequestAccessVisibility();
           });
       };
     }
@@ -239,6 +251,7 @@ function applyChanges() {
     var state = hasProperty(options, id);
     document.getElementById(id).checked = state;
   });
+  syncRequestAccessVisibility();
 }
 
 supported.forEach((id) => {

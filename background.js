@@ -330,6 +330,8 @@ chrome.windows.onFocusChanged.addListener(async (id) => {
   }
   if (id === chrome.windows.WINDOW_ID_NONE) return;
   if (state.autoPauseWindow !== null && state.autoPauseWindow !== id) return;
+  // Delay handling window focus so cross-window tab switches (where window focus
+  // fires before the target tab activates) don't briefly resume the old active media tab.
   focusTimer = setTimeout(async () => {
     focusTimer = null;
     const seq = tabChangeSeq;

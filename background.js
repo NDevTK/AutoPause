@@ -8,6 +8,7 @@ const shortMediaDebounce = 5000; // ms, for tabs without content script access
 const pendingAudible = new Map();
 const pendingWebAudio = new Map();
 const pendingPiPTokens = new Map();
+const lastResumed = new Map();
 const hasTabSharingState =
   typeof browser !== 'undefined' &&
   typeof browser.runtime?.getBrowserInfo === 'function';
@@ -184,6 +185,23 @@ function setBackgroundAudioTab(
 function setIgnoredTab(tabId, enabled = !state.ignoredTabs.has(tabId)) {
   if (!enabled) {
     if (!state.ignoredTabs.delete(tabId)) return;
+    const pipId = getPiPTabId(tabId);
+    if (pipId !== null) {
+      chrome.tabs
+        .get(pipId)
+        .then((pipTab) => {
+          if (state.ignoredTabs.has(tabId)) return;
+          if (pipTab.audible) {
+            state.audiblePiP.add(tabId);
+            save();
+          }
+          send(tabId, 'new');
+        })
+        .catch(() => {
+          if (!state.ignoredTabs.has(tabId)) send(tabId, 'new');
+        });
+      return;
+    }
     send(tabId, 'new');
   } else {
     state.ignoredTabs.add(tabId);
@@ -267,6 +285,12 @@ function getPiPTabId(openerId) {
   return null;
 }
 
+function setTabMuted(id, muted) {
+  chrome.tabs.update(id, {muted}).catch(() => {});
+  const pipId = getPiPTabId(id);
+  if (pipId !== null) chrome.tabs.update(pipId, {muted}).catch(() => {});
+}
+
 function isValidPiPToken(token) {
   return typeof token === 'string' && /^[0-9a-f]{32}$/.test(token);
 }
@@ -296,6 +320,9 @@ async function pairDocumentPiP(pipId, openerId) {
     !state.ignoredTabs.has(openerId) &&
     (state.autoPauseWindow === null ||
       state.autoPauseWindow === openerTab.windowId);
+  if (allowed && openerTab.mutedInfo?.muted) {
+    chrome.tabs.update(pipId, {muted: true}).catch(() => {});
+  }
   if (state.media.delete(pipId) && allowed) {
     state.media.add(openerId);
     if (state.mediaPlaying === pipId) state.mediaPlaying = openerId;
@@ -304,7 +331,7 @@ async function pairDocumentPiP(pipId, openerId) {
     await tabChange(openerTab);
   }
   if (pipTab.audible && allowed) {
-    applyAudibleChange(openerTab, true, true);
+    await applyAudibleChange(openerTab, true, true);
   }
   save();
 }
@@ -515,8 +542,7 @@ function onPlay(tab, id = '', userActivation = false) {
   state.mediaPlaying = tab.id;
   if (state.lastToggled === tab.id) state.lastToggled = null;
 
-  if (hasProperty(options, 'muteonpause'))
-    chrome.tabs.update(tab.id, {muted: false});
+  if (hasProperty(options, 'muteonpause')) setTabMuted(tab.id, false);
 
   if (hasProperty(options, 'permediapause') && id.length === 36)
     send(tab.id, 'pauseOther', id);
@@ -647,13 +673,27 @@ function getResumeTab(exclude) {
 }
 
 // User may have multiple windows open.
+let focusEventSeq = 0;
 chrome.windows.onFocusChanged.addListener(async (id) => {
   await initializationCompletePromise;
+  const focusSeq = ++focusEventSeq;
   if (focusTimer !== null) {
     clearTimeout(focusTimer);
     focusTimer = null;
   }
   if (id === chrome.windows.WINDOW_ID_NONE) return;
+  if (state.pipOpeners.size > 0) {
+    const seq = tabChangeSeq;
+    const [tab] = await chrome.tabs
+      .query({active: true, windowId: id})
+      .catch(() => []);
+    if (focusSeq !== focusEventSeq) return;
+    if (tab && seq === tabChangeSeq && state.pipOpeners.has(tab.id)) {
+      await tabChange(tab);
+      save();
+      return;
+    }
+  }
   // Delay handling window focus so cross-window tab switches (where window focus
   // fires before the target tab activates) don't briefly resume the old active media tab.
   focusTimer = setTimeout(async () => {
@@ -771,19 +811,19 @@ function pause(id, checkHidden) {
   if (checkHidden) {
     send(id, 'hidden');
   } else {
-    if (hasProperty(options, 'muteonpause'))
-      chrome.tabs.update(id, {muted: true});
+    lastResumed.delete(id);
+    if (hasProperty(options, 'muteonpause')) setTabMuted(id, true);
     send(id, 'pause');
   }
 }
 
 function play(id, force) {
   // Security: If muteonpause is enabled, ensure a tab is not unmuted when not wanted.
-  if (hasProperty(options, 'muteonpause'))
-    chrome.tabs.update(id, {muted: false});
+  if (hasProperty(options, 'muteonpause')) setTabMuted(id, false);
   if (hasProperty(options, 'disableresume') && !force) {
     send(id, 'allowplayback');
   } else {
+    lastResumed.set(id, Date.now());
     send(id, 'play');
   }
 }
@@ -889,6 +929,7 @@ function remove(tabId) {
   state.backgroundaudio.delete(tabId);
   state.mutedTabs.delete(tabId);
   state.legacyMedia.delete(tabId);
+  lastResumed.delete(tabId);
   if (state.lastToggled === tabId) state.lastToggled = null;
   if (pendingAudible.has(tabId)) {
     clearTimeout(pendingAudible.get(tabId));
@@ -901,13 +942,14 @@ function remove(tabId) {
   onPause(tabId);
 }
 
-function applyAudibleChange(tab, audible, isPiP = false) {
+async function applyAudibleChange(tab, audible, isPiP = false) {
   const tabId = tab.id;
   if (isPiP) {
     if (audible) state.audiblePiP.add(tabId);
     else state.audiblePiP.delete(tabId);
   }
   if (audible) {
+    lastResumed.delete(tabId);
     if ((state.locked || state.manualPaused) && state.media.has(tabId)) {
       pause(tabId);
       return;
@@ -943,6 +985,23 @@ function applyAudibleChange(tab, audible, isPiP = false) {
   } else {
     // Moving media into documentPictureInPicture can make the opener tab inaudible while its PiP tab is audible (and vice versa).
     if (isPiP ? tab.audible : state.audiblePiP.has(tabId)) return;
+    const resumedAt = lastResumed.get(tabId);
+    if (resumedAt !== undefined) {
+      lastResumed.delete(tabId);
+      if (
+        Date.now() - resumedAt < 1000 &&
+        state.media.has(tabId) &&
+        (await isPlaying(tabId))
+      ) {
+        return;
+      }
+      if (
+        state.audiblePiP.has(tabId) ||
+        (await chrome.tabs.get(tabId).catch(() => null))?.audible
+      ) {
+        return;
+      }
+    }
     // Cancel pending debounce if tab stopped being audible.
     if (pendingAudible.has(tabId)) {
       clearTimeout(pendingAudible.get(tabId));
@@ -1005,6 +1064,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     // If the tab gets unmuted, resume it.
     else if (!changeInfo.mutedInfo.muted && state.mutedMedia.has(tabId)) {
       if (!state.locked && !state.manualPaused) {
+        state.mutedMedia.delete(tabId);
         state.mediaPlaying = tabId;
         play(tabId, true);
       }
@@ -1014,7 +1074,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     }
   }
   if (hasProperty(changeInfo, 'audible')) {
-    applyAudibleChange(tab, changeInfo.audible, isPiP);
+    await applyAudibleChange(tab, changeInfo.audible, isPiP);
   }
   save();
 });

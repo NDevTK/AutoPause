@@ -308,6 +308,9 @@ var pausedGetter = Object.getOwnPropertyDescriptor(
   'paused'
 ).get;
 
+var relatedTargetGetter = window.MouseEvent
+  ? Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'relatedTarget')?.get
+  : null;
 var trackKindGetter = window.MediaStreamTrack
   ? Object.getOwnPropertyDescriptor(MediaStreamTrack.prototype, 'kind')?.get
   : null;
@@ -344,13 +347,18 @@ function isMediaElement(e) {
   }
 }
 
+function isAudioTrack(t) {
+  try {
+    return trackKindGetter?.call(t) === 'audio';
+  } catch {
+    return false;
+  }
+}
+
 function isLiveAudioTrack(t, win) {
   try {
     if (win?.closed) return false;
-    return (
-      trackKindGetter?.call(t) === 'audio' &&
-      trackStateGetter?.call(t) === 'live'
-    );
+    return isAudioTrack(t) && trackStateGetter?.call(t) === 'live';
   } catch {
     return false;
   }
@@ -532,8 +540,11 @@ addListener(document);
 // WindowScript hands over detached and shadow root media (e.g. new Audio().play()) via relatedTarget, no DOM changes needed.
 // Security: The event can be dispatched by the website, the brand check ensures only real media is tracked.
 function onMediaHandoff(event) {
-  const e = event.relatedTarget;
-  if (validMedia(e)) addListener(e);
+  const e = relatedTargetGetter?.call(event);
+  if (validMedia(e)) {
+    event.stopImmediatePropagation();
+    addListener(e);
+  }
 }
 
 function syncMic(activation) {
@@ -549,7 +560,9 @@ function syncMic(activation) {
 
 async function onMicHandoff(event) {
   if (isDocumentPiP()) return;
-  const t = event.relatedTarget;
+  const t = relatedTargetGetter?.call(event);
+  if (!isAudioTrack(t)) return;
+  event.stopImmediatePropagation();
   const win = event.currentTarget;
   if (!isLiveAudioTrack(t, win) || MicTracks.has(t)) {
     syncMic();
@@ -610,9 +623,11 @@ function syncAudioContext(ctx, data, ev) {
 }
 
 function onWebAudioHandoff(event) {
-  const ctx = event.relatedTarget;
+  const ctx = relatedTargetGetter?.call(event);
+  if (!isAudioContext(ctx)) return;
+  event.stopImmediatePropagation();
+  if (AudioContexts.has(ctx)) return;
   const win = event.currentTarget;
-  if (!isAudioContext(ctx) || AudioContexts.has(ctx)) return;
   const st = getAudioCtxState(ctx, win);
   if (!st || st === 'closed') return;
   const controller = new AbortController();
@@ -783,8 +798,16 @@ function checkShadow(DOM = document, report = true) {
   }
 }
 
-function checkDOM() {
-  for (const e of document.querySelectorAll('audio, video')) {
+function checkDOM(DOM = document) {
+  if (
+    DOM === document &&
+    window.documentPictureInPicture &&
+    documentPictureInPicture.window
+  ) {
+    addListener(documentPictureInPicture.window.document);
+    checkDOM(documentPictureInPicture.window.document);
+  }
+  for (const e of DOM.querySelectorAll('audio, video')) {
     if (!isPaused(e)) {
       if (validMedia(e)) {
         addMedia(e);

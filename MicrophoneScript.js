@@ -8,12 +8,27 @@
 
   if (!window.MediaDevices || !window.MediaStreamTrack) return;
 
+  const NativeMediaStreamTrack = window.MediaStreamTrack;
+  const dispatchEvent = window.EventTarget.prototype.dispatchEvent;
+  const NativeMouseEvent = window.MouseEvent;
+  const trackKindGetter = Object.getOwnPropertyDescriptor(
+    NativeMediaStreamTrack.prototype,
+    'kind'
+  )?.get;
+  const trackStateGetter = Object.getOwnPropertyDescriptor(
+    NativeMediaStreamTrack.prototype,
+    'readyState'
+  )?.get;
+  const getAudioTracks = window.MediaStream?.prototype?.getAudioTracks;
+  const PromiseResolve = Promise.resolve.bind(Promise);
+
   const tracked = new WeakSet();
 
   function notify(track) {
     try {
-      window.dispatchEvent(
-        new MouseEvent('autopauseextension-mic', {relatedTarget: track})
+      dispatchEvent.call(
+        window,
+        new NativeMouseEvent('autopauseextension-mic', {relatedTarget: track})
       );
     } catch {
       // Extension errors should not affect the API.
@@ -21,7 +36,11 @@
   }
 
   function trackAudio(track) {
-    if (!(track instanceof MediaStreamTrack) || track.kind !== 'audio') return;
+    if (
+      !(track instanceof NativeMediaStreamTrack) ||
+      trackKindGetter?.call(track) !== 'audio'
+    )
+      return;
     if (tracked.has(track)) return;
     tracked.add(track);
     notify(track);
@@ -32,12 +51,16 @@
     window.MediaDevices.prototype.getUserMedia = function () {
       const promise = getUserMedia.apply(this, arguments);
       try {
-        Promise.resolve(promise).then(
+        PromiseResolve(promise).then(
           (stream) => {
             try {
-              if (stream && typeof stream.getAudioTracks === 'function') {
-                for (const track of stream.getAudioTracks()) {
-                  if (track.readyState === 'live') trackAudio(track);
+              const tracks = getAudioTracks
+                ? getAudioTracks.call(stream)
+                : stream?.getAudioTracks?.();
+              if (tracks) {
+                for (const track of tracks) {
+                  if (trackStateGetter?.call(track) === 'live')
+                    trackAudio(track);
                 }
               }
             } catch {}
@@ -49,9 +72,9 @@
     };
   }
 
-  const stop = window.MediaStreamTrack.prototype.stop;
+  const stop = NativeMediaStreamTrack.prototype.stop;
   if (typeof stop === 'function') {
-    window.MediaStreamTrack.prototype.stop = function () {
+    NativeMediaStreamTrack.prototype.stop = function () {
       const result = stop.apply(this, arguments);
       try {
         if (tracked.has(this)) notify(this);
@@ -60,12 +83,12 @@
     };
   }
 
-  const clone = window.MediaStreamTrack.prototype.clone;
+  const clone = NativeMediaStreamTrack.prototype.clone;
   if (typeof clone === 'function') {
-    window.MediaStreamTrack.prototype.clone = function () {
+    NativeMediaStreamTrack.prototype.clone = function () {
       const cloned = clone.apply(this, arguments);
       try {
-        if (tracked.has(this) && cloned?.readyState === 'live') {
+        if (tracked.has(this) && trackStateGetter?.call(cloned) === 'live') {
           trackAudio(cloned);
         }
       } catch {}

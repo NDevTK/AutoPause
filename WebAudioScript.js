@@ -9,25 +9,42 @@
   const NativeAudioContext = window.AudioContext || window.webkitAudioContext;
   if (!NativeAudioContext || !window.AudioNode?.prototype?.connect) return;
 
+  const NativeMediaElementSource = window.MediaElementAudioSourceNode;
+  const contextGetter = Object.getOwnPropertyDescriptor(
+    window.AudioNode.prototype,
+    'context'
+  )?.get;
+  const destinationGetter = Object.getOwnPropertyDescriptor(
+    (window.BaseAudioContext || NativeAudioContext).prototype,
+    'destination'
+  )?.get;
+  const dispatchEvent = window.EventTarget.prototype.dispatchEvent;
+  const NativeMouseEvent = window.MouseEvent;
   const connected = new WeakSet();
 
   const connect = window.AudioNode.prototype.connect;
   window.AudioNode.prototype.connect = function (dest) {
     const res = connect.apply(this, arguments);
     try {
-      const ctx = this.context;
+      const ctx = contextGetter ? contextGetter.call(this) : this.context;
+      const ctxDest =
+        ctx && destinationGetter
+          ? destinationGetter.call(ctx)
+          : ctx?.destination;
       if (
         ctx instanceof NativeAudioContext &&
-        dest === ctx.destination &&
+        dest === ctxDest &&
         !(
-          window.MediaElementAudioSourceNode &&
-          this instanceof window.MediaElementAudioSourceNode
+          NativeMediaElementSource && this instanceof NativeMediaElementSource
         ) &&
         !connected.has(ctx)
       ) {
         connected.add(ctx);
-        window.dispatchEvent(
-          new MouseEvent('autopauseextension-webaudio', {relatedTarget: ctx})
+        dispatchEvent.call(
+          window,
+          new NativeMouseEvent('autopauseextension-webaudio', {
+            relatedTarget: ctx
+          })
         );
       }
     } catch {

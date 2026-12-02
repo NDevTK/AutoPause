@@ -8,17 +8,35 @@
   if (window.autoPauseExtensionInjected) return;
   window.autoPauseExtensionInjected = true;
 
-  const play = window.HTMLMediaElement.prototype.play;
-  window.HTMLMediaElement.prototype.play = function () {
+  const NativeMediaElement = window.HTMLMediaElement;
+  const play = NativeMediaElement.prototype.play;
+  const pausedGetter = Object.getOwnPropertyDescriptor(
+    NativeMediaElement.prototype,
+    'paused'
+  )?.get;
+  const getRootNode = window.Node.prototype.getRootNode;
+  const ownerDocGetter = Object.getOwnPropertyDescriptor(
+    window.Node.prototype,
+    'ownerDocument'
+  )?.get;
+  const dispatchEvent = window.EventTarget.prototype.dispatchEvent;
+  const NativeMouseEvent = window.MouseEvent;
+
+  NativeMediaElement.prototype.play = function () {
     try {
+      pausedGetter?.call(this);
       // Detached or in a shadow root: play events won't reach the content script's document listener.
       if (
-        this instanceof HTMLMediaElement &&
-        this.getRootNode() !== this.ownerDocument
+        pausedGetter &&
+        ownerDocGetter &&
+        getRootNode.call(this) !== ownerDocGetter.call(this)
       ) {
         // relatedTarget passes the element reference to the content script's isolated world.
-        window.dispatchEvent(
-          new MouseEvent('autopauseextension-media', {relatedTarget: this})
+        dispatchEvent.call(
+          window,
+          new NativeMouseEvent('autopauseextension-media', {
+            relatedTarget: this
+          })
         );
       }
     } catch {

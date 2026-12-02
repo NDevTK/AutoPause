@@ -186,10 +186,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       pauseOther(message.body);
       break;
     case 'new':
-      checkShadow();
-      checkDOM();
+      checkShadow(document, false);
+      checkDOM(document, false);
+      Elements.forEach((data, e) => {
+        if (!isPaused(e) && validMedia(e)) onPlay(e);
+      });
       notifyRunningWebAudio();
       syncMic();
+      if (hasMic) send('micStart', '', undefined, false);
       break;
   }
 });
@@ -768,6 +772,9 @@ async function resume(shouldPlay) {
     data.wasPlaying = false;
     if (shouldPlay === false) {
       data.active = false;
+      try {
+        ctx.dispatchEvent(new Event('statechange'));
+      } catch {}
       return;
     }
     Promise.resolve(audioCtxResume?.call(ctx)).catch(() => {});
@@ -798,20 +805,20 @@ function checkShadow(DOM = document, report = true) {
   }
 }
 
-function checkDOM(DOM = document) {
+function checkDOM(DOM = document, report = true) {
   if (
     DOM === document &&
     window.documentPictureInPicture &&
     documentPictureInPicture.window
   ) {
     addListener(documentPictureInPicture.window.document);
-    checkDOM(documentPictureInPicture.window.document);
+    checkDOM(documentPictureInPicture.window.document, report);
   }
   for (const e of DOM.querySelectorAll('audio, video')) {
     if (!isPaused(e)) {
       if (validMedia(e)) {
         addMedia(e);
-        onPlay(e);
+        if (report) onPlay(e);
       }
     }
   }

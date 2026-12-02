@@ -328,7 +328,7 @@ function autoComplete(e) {
 autoComplete(userinput);
 autoComplete(exclude);
 
-async function permissionUpdate() {
+function permissionUpdate() {
   const regex = /^(https?|file|ftp|\*):\/\/(\*|\*\.[^*/]+|[^*/]+)\/.*$/;
   const domains = userinput.value
     .split(' ')
@@ -347,21 +347,21 @@ async function permissionUpdate() {
   exclude.value = newExclude.join(' ');
   syncSiteExcludeCheckbox();
 
-  if (remove.length > 0) {
-    chrome.permissions.remove(
+  // Security: Maybe discourage the usage of <all_urls>
+  if (add.length > 0) {
+    chrome.permissions.request(
       {
-        origins: remove
+        origins: add
       },
       () => {
         getPermissions();
       }
     );
   }
-  // Security: Maybe discourage the usage of <all_urls>
-  if (add.length > 0) {
-    chrome.permissions.request(
+  if (remove.length > 0) {
+    chrome.permissions.remove(
       {
-        origins: add
+        origins: remove
       },
       () => {
         getPermissions();

@@ -22,13 +22,9 @@ body {
 }
 
 html.popup body {
-  width: 23rem;
+  width: 26rem;
   max-width: 100%;
   padding: 10px;
-}
-
-html.popup #fullsettings {
-  display: none;
 }
 
 .card {
@@ -39,7 +35,7 @@ html.popup #fullsettings {
   margin-bottom: 10px;
 }
 
-html.popup .card {
+.card:last-child {
   margin-bottom: 0;
 }
 
@@ -166,13 +162,4 @@ button {
 
 button:hover {
   background-color: #3d92cc;
-}
-
-button.secondary {
-  background-color: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.14);
-}
-
-button.secondary:hover {
-  background-color: rgba(255, 255, 255, 0.14);
 }

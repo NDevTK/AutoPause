@@ -29,9 +29,7 @@ shortcuts.addEventListener('keyup', (event) => {
   }
 });
 
-if (!new URLSearchParams(location.search).has('popup')) {
-  getCommands();
-}
+getCommands();
 
 async function getCommands() {
   commands = await browser.commands.getAll();

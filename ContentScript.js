@@ -11,98 +11,113 @@ var hasMic = false;
 
 var AudioContexts = new Map();
 
-var hasDocumentPiP = Boolean(
-  window === window.top && window.documentPictureInPicture?.window
-);
+var messageDataGetter = window.MessageEvent
+  ? Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data')?.get
+  : null;
+var dispatchEventFn = EventTarget.prototype.dispatchEvent;
+
+function randomPiPToken() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Pair a newly opened documentPictureInPicture window with its opener tab at document_start before any page listener can exist.
+if (window.opener && window === window.top) {
+  window.addEventListener(
+    'autopauseextension-pip',
+    (event) => {
+      if (!isDocumentPiP()) return;
+      event.stopImmediatePropagation();
+      const token = messageDataGetter?.call(event);
+      if (typeof token === 'string' && token.length === 32) {
+        send('documentPiPWindow', token);
+      }
+    },
+    {
+      capture: true,
+      passive: true
+    }
+  );
+}
 
 if (window === window.top && window.documentPictureInPicture)
-  documentPictureInPicture.addEventListener('enter', (event) => {
-    if (event.isTrusted && event instanceof DocumentPictureInPictureEvent) {
-      hasDocumentPiP = true;
-      const pipDoc = event.window.document;
-      // Track media in the top documentPictureInPicture window from the opener tab.
-      addListener(pipDoc);
-      // WindowScript in the documentPictureInPicture window hands its detached/shadow media to the opener.
-      event.window.addEventListener(
-        'autopauseextension-media',
-        onMediaHandoff,
-        {
+  documentPictureInPicture.addEventListener(
+    'enter',
+    (event) => {
+      if (event.isTrusted && event instanceof DocumentPictureInPictureEvent) {
+        const token = randomPiPToken();
+        send('documentPiPOpener', token);
+        dispatchEventFn.call(
+          event.window,
+          new MessageEvent('autopauseextension-pip', {data: token})
+        );
+        const pipDoc = event.window.document;
+        // Track media in the top documentPictureInPicture window from the opener tab.
+        addListener(pipDoc);
+        // WindowScript in the documentPictureInPicture window hands its detached/shadow media to the opener.
+        event.window.addEventListener(
+          'autopauseextension-media',
+          onMediaHandoff,
+          {
+            capture: true,
+            passive: true
+          }
+        );
+        event.window.addEventListener('autopauseextension-mic', onMicHandoff, {
           capture: true,
           passive: true
-        }
-      );
-      event.window.addEventListener('autopauseextension-mic', onMicHandoff, {
-        capture: true,
-        passive: true
-      });
-      event.window.addEventListener(
-        'autopauseextension-webaudio',
-        onWebAudioHandoff,
-        {
-          capture: true,
-          passive: true
-        }
-      );
-      // The documentPictureInPicture window can be audible instead of this tab; its content script fires these.
-      event.window.addEventListener(
-        'autopauseextension-audible',
-        () => {
-          checkShadow(pipDoc);
-          send('documentPiPAudible', true);
-        },
-        {
-          capture: true,
-          passive: true
-        }
-      );
-      event.window.addEventListener(
-        'autopauseextension-inaudible',
-        () => {
-          deactivateSilentWebAudio();
-          send('documentPiPAudible', false);
-        },
-        {
-          capture: true,
-          passive: true
-        }
-      );
-      event.window.addEventListener('focus', (e) => {
-        if (e.isTrusted) send('tabFocus');
-      });
-      event.window.addEventListener(
-        'pagehide',
-        () => {
-          hasDocumentPiP = false;
-          send('documentPiPClose');
-          // Give the page's pagehide handlers and browser window teardown time to finish; pruneDead() guards the gap.
-          setTimeout(() => {
-            let removed = false;
-            Elements.forEach((data, e) => {
-              if (isDeadMedia(e)) {
-                try {
-                  data.controller?.abort();
-                  normalPlayback(e);
-                } catch {}
-                Elements.delete(e);
-                removed = true;
-              }
-            });
-            AudioContexts.forEach((data, ctx) => {
-              if (pruneDeadAudioCtx(ctx) && data.active) removed = true;
-            });
-            syncMic();
-            if (removed && !isPlaying()) send('pause');
-          }, 100);
-        },
-        {passive: true}
-      );
-      // The documentPictureInPicture window takes focus when opened by the user, possibly before the listener above.
-      if (document.hasFocus() || event.window.document.hasFocus())
-        send('tabFocus');
-    }
-  });
+        });
+        event.window.addEventListener(
+          'autopauseextension-webaudio',
+          onWebAudioHandoff,
+          {
+            capture: true,
+            passive: true
+          }
+        );
+        event.window.addEventListener('focus', (e) => {
+          if (e.isTrusted) send('tabFocus');
+        });
+        event.window.addEventListener(
+          'pagehide',
+          () => {
+            // Give the page's pagehide handlers and browser window teardown time to finish; pruneDead() guards the gap.
+            setTimeout(() => {
+              let removed = false;
+              Elements.forEach((data, e) => {
+                if (isDeadMedia(e)) {
+                  try {
+                    data.controller?.abort();
+                    normalPlayback(e);
+                  } catch {}
+                  Elements.delete(e);
+                  removed = true;
+                }
+              });
+              AudioContexts.forEach((data, ctx) => {
+                if (pruneDeadAudioCtx(ctx) && data.active) removed = true;
+              });
+              syncMic();
+              if (removed && !isPlaying()) send('pause');
+            }, 100);
+          },
+          {passive: true}
+        );
+        // The documentPictureInPicture window takes focus when opened by the user, possibly before the listener above.
+        if (document.hasFocus() || event.window.document.hasFocus())
+          send('tabFocus');
+      }
+    },
+    {capture: true}
+  );
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Top-level documentPictureInPicture media is tracked by the opener; subframes inside PiP handle messages normally.
+  if (isDocumentPiP()) {
+    if (message.type === 'documentPiP') sendResponse('true');
+    return;
+  }
   // Shadow media started without play() (e.g. autoplay) while the tab was already audible isn't tracked yet.
   if (
     [
@@ -169,21 +184,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'syncMic':
       syncMic();
       if (hasMic) send('micStart', '', undefined, true);
-      break;
-    case 'documentPiP':
-      if (!isDocumentPiP()) break;
-      sendResponse('true');
-      break;
-    case 'documentPiPAudible':
-      if (!isDocumentPiP()) break;
-      window.dispatchEvent(
-        new Event(
-          message.body
-            ? 'autopauseextension-audible'
-            : 'autopauseextension-inaudible'
-        )
-      );
-      sendResponse('true');
       break;
     case 'pauseOther':
       pauseOther(message.body);
@@ -813,10 +813,7 @@ function send(message, body = '', duration, activation) {
 window.addEventListener(
   'pagehide',
   () => {
-    if (hasDocumentPiP || window.documentPictureInPicture?.window) {
-      hasDocumentPiP = false;
-      send('documentPiPClose');
-    }
+    if (isDocumentPiP()) return;
     if (hasMic) {
       hasMic = false;
       MicTracks.clear();
@@ -839,6 +836,7 @@ function visiblePopup() {
 }
 
 function checkVisibility() {
+  if (isDocumentPiP()) return;
   if (!visiblePopup()) {
     checkShadow();
     send('hidden');

@@ -7,6 +7,7 @@ const shortMediaDuration = 3; // seconds
 const shortMediaDebounce = 5000; // ms, for tabs without content script access
 const pendingAudible = new Map();
 const pendingWebAudio = new Map();
+const pendingPiPTokens = new Map();
 const hasTabSharingState =
   typeof browser !== 'undefined' &&
   typeof browser.runtime?.getBrowserInfo === 'function';
@@ -37,6 +38,7 @@ state.ignoredTabs = new Set();
 state.mutedMedia = new Set(); // Tab IDs of resumable muted media.
 state.legacyMedia = new Set(); // Tab IDs of old media.
 state.audiblePiP = new Set(); // Opener tab IDs whose documentPictureInPicture tab is audible.
+state.pipOpeners = new Map(); // Document PiP tab ID -> opener tab ID.
 state.micTabs = new Set(); // Tab IDs with an active microphone stream.
 state.manualPaused = false;
 state.autoPauseWindow = null;
@@ -52,6 +54,7 @@ async function save() {
   for (let value of setItems) {
     temp[value] = [...temp[value]];
   }
+  temp.pipOpeners = [...state.pipOpeners];
   let result = await chrome.storage.session.set({state: temp});
 }
 
@@ -72,6 +75,9 @@ async function restore() {
     for (let value of setItems) {
       result.state[value] = new Set(result.state[value]);
     }
+    result.state.pipOpeners = Array.isArray(result.state.pipOpeners)
+      ? new Map(result.state.pipOpeners)
+      : new Map();
     state = Object.assign(state, result.state);
   }
   let result2 = await chrome.storage.sync.get(['options', 'exclude']);
@@ -80,7 +86,6 @@ async function restore() {
   if (Array.isArray(result2.exclude)) exclude = result2.exclude;
   resolveInitialization();
   updateBadge();
-  updateActionPopup();
 }
 
 restore();
@@ -128,12 +133,6 @@ chrome.storage.onChanged.addListener((result, areaName) => {
         updateContentScripts();
       }
     }
-    if (
-      hasProperty(prevOptions, 'nopermission') !==
-      hasProperty(options, 'nopermission')
-    ) {
-      updateActionPopup();
-    }
   }
   if (
     typeof result.exclude === 'object' &&
@@ -144,16 +143,6 @@ chrome.storage.onChanged.addListener((result, areaName) => {
     updateContentScripts();
   }
 });
-
-async function updateActionPopup(p) {
-  await initializationCompletePromise;
-  if (!Array.isArray(p?.origins)) p = await chrome.permissions.getAll();
-  const onboarded =
-    p.origins.length > 0 || hasProperty(options, 'nopermission');
-  await chrome.action.setPopup({
-    popup: onboarded ? 'options.html?popup=1' : ''
-  });
-}
 
 // On install display the options page so the user can give permissions.
 chrome.runtime.onInstalled.addListener(async (details) => {
@@ -168,14 +157,6 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   if (details.reason === 'install') {
     chrome.runtime.openOptionsPage();
   }
-});
-
-// Wake the service worker on browser startup so restore() configures the popup and badge.
-chrome.runtime.onStartup.addListener(() => initializationCompletePromise);
-
-chrome.action.onClicked.addListener(async () => {
-  await updateActionPopup();
-  chrome.runtime.openOptionsPage();
 });
 
 function onMute(tabId) {
@@ -279,6 +260,83 @@ function onExtensionMessage(message) {
   save();
 }
 
+function getPiPTabId(openerId) {
+  for (const [pipId, id] of state.pipOpeners) {
+    if (id === openerId) return pipId;
+  }
+  return null;
+}
+
+function hasOpenOrPendingPiP(openerId) {
+  if (getPiPTabId(openerId) !== null) return true;
+  for (const entry of pendingPiPTokens.values()) {
+    if (entry.openerId === openerId) return true;
+  }
+  return false;
+}
+
+function isValidPiPToken(token) {
+  return typeof token === 'string' && /^[0-9a-f]{32}$/.test(token);
+}
+
+async function pairDocumentPiP(pipId, openerId) {
+  if (pipId === openerId) return;
+  for (const [oldPipId, id] of state.pipOpeners) {
+    if (oldPipId === pipId || id === openerId) {
+      state.pipOpeners.delete(oldPipId);
+    }
+  }
+  state.pipOpeners.set(pipId, openerId);
+  let openerTab, pipTab;
+  try {
+    [openerTab, pipTab] = await Promise.all([
+      chrome.tabs.get(openerId),
+      chrome.tabs.get(pipId)
+    ]);
+  } catch {
+    state.pipOpeners.delete(pipId);
+    save();
+    return;
+  }
+  state.otherTabs.delete(pipId);
+  const allowed =
+    !state.ignoredTabs.has(openerId) &&
+    (state.autoPauseWindow === null ||
+      state.autoPauseWindow === openerTab.windowId);
+  if (state.media.delete(pipId) && allowed) {
+    state.media.add(openerId);
+    if (state.mediaPlaying === pipId) state.mediaPlaying = openerId;
+  }
+  if (state.activeTab === pipId) {
+    await tabChange(openerTab);
+  }
+  if (pipTab.audible && allowed) {
+    handlePiPAudible(openerTab, true);
+  }
+  save();
+}
+
+async function recordPiPToken(token, role, tabId) {
+  if (pendingPiPTokens.size >= 64 && !pendingPiPTokens.has(token)) {
+    const oldest = pendingPiPTokens.keys().next().value;
+    clearTimeout(pendingPiPTokens.get(oldest)?.timer);
+    pendingPiPTokens.delete(oldest);
+  }
+  const entry = pendingPiPTokens.get(token) || {};
+  if (role === 'opener') entry.openerId = tabId;
+  else entry.pipId = tabId;
+  if (entry.openerId !== undefined && entry.pipId !== undefined) {
+    clearTimeout(entry.timer);
+    pendingPiPTokens.delete(token);
+    await pairDocumentPiP(entry.pipId, entry.openerId);
+  } else {
+    if (!entry.timer) {
+      entry.timer = setTimeout(() => pendingPiPTokens.delete(token), 5000);
+    }
+    pendingPiPTokens.set(token, entry);
+  }
+}
+
 chrome.runtime.onMessage.addListener(async (message, sender) => {
   await initializationCompletePromise;
   if (sender.origin === location.origin) {
@@ -287,31 +345,58 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
   }
   // Security: Messages are from untrusted website content scripts.
   if (!hasProperty(sender, 'tab')) return;
+  if (message.type === 'documentPiPOpener') {
+    if (sender.frameId === 0 && isValidPiPToken(message.body)) {
+      await recordPiPToken(message.body, 'opener', sender.tab.id);
+    }
+    return;
+  }
+  if (message.type === 'documentPiPWindow') {
+    if (
+      sender.frameId === 0 &&
+      (!sender.tab.url || sender.tab.url === 'about:blank') &&
+      isValidPiPToken(message.body)
+    ) {
+      await recordPiPToken(message.body, 'pip', sender.tab.id);
+    }
+    return;
+  }
+  let senderTab = sender.tab;
+  const mappedOpenerId = state.pipOpeners.get(senderTab.id);
+  if (mappedOpenerId !== undefined) {
+    try {
+      senderTab = await chrome.tabs.get(mappedOpenerId);
+    } catch {
+      state.pipOpeners.delete(sender.tab.id);
+      save();
+      return;
+    }
+  }
   if (
     state.autoPauseWindow !== null &&
-    state.autoPauseWindow !== sender.tab.windowId
+    state.autoPauseWindow !== senderTab.windowId
   )
     return;
-  state.otherTabs.delete(sender.tab.id);
-  if (state.ignoredTabs.has(sender.tab.id)) return;
+  state.otherTabs.delete(senderTab.id);
+  if (state.ignoredTabs.has(senderTab.id)) return;
   switch (message.type) {
     case 'hidden':
-      if (await visiblePopup(sender.tab.id)) break;
-      if (state.mutedTabs.has(sender.tab.id)) {
+      if (await visiblePopup(senderTab.id)) break;
+      if (state.mutedTabs.has(senderTab.id)) {
         if (
           hasProperty(options, 'muteonpause') &&
-          state.mutedMedia.has(sender.tab.id)
+          state.mutedMedia.has(senderTab.id)
         ) {
-          state.media.add(sender.tab.id);
+          state.media.add(senderTab.id);
         }
         // Pause hidden muted tabs.
-        pause(sender.tab.id);
+        pause(senderTab.id);
       }
       break;
     case 'play':
-      if (sender.tab.mutedInfo.muted) {
-        state.mutedMedia.add(sender.tab.id);
-        onMute(sender.tab.id);
+      if (senderTab.mutedInfo.muted || sender.tab.mutedInfo.muted) {
+        state.mutedMedia.add(senderTab.id);
+        onMute(senderTab.id);
       } else {
         // Ignore short media (e.g. notification sounds) when option is enabled.
         if (
@@ -321,60 +406,44 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
           message.duration < shortMediaDuration
         )
           break;
-        state.mutedMedia.delete(sender.tab.id);
-        state.media.add(sender.tab.id);
-        onPlay(sender.tab, message.body, message.userActivation);
+        state.mutedMedia.delete(senderTab.id);
+        state.media.add(senderTab.id);
+        onPlay(senderTab, message.body, message.userActivation);
       }
       break;
     case 'playMuted':
-      if (await isPlaying(sender.tab.id)) break;
-      state.mutedMedia.delete(sender.tab.id);
-      onMute(sender.tab.id);
+      if (await isPlaying(senderTab.id)) break;
+      state.mutedMedia.delete(senderTab.id);
+      onMute(senderTab.id);
       break;
     case 'pause':
-      if (await isPlaying(sender.tab.id)) break;
-      remove(sender.tab.id);
+      if (await isPlaying(senderTab.id)) break;
+      remove(senderTab.id);
       break;
     case 'tabFocus':
-      // Security: Verify the action is actually a real tab activation (documentPictureInPicture)
-      tabChange(sender.tab);
-      break;
-    case 'documentPiPAudible':
-      // Security: Can be faked by the website, but onPlay still applies denyPlay to this tab.
-      if (message.body === true) {
-        state.audiblePiP.add(sender.tab.id);
-        if (state.media.has(sender.tab.id)) {
-          onPlay(sender.tab);
-        } else if (hasProperty(options, 'webaudio')) {
-          send(sender.tab.id, 'audible', true);
-        }
-      } else if (message.body === false) {
-        state.audiblePiP.delete(sender.tab.id);
-        if (state.media.has(sender.tab.id) && !sender.tab.audible) {
-          send(sender.tab.id, 'inaudible');
-          onPause(sender.tab.id);
-        }
+      // Security: Only allow top-frame openers with an open/opening documentPictureInPicture window.
+      if (sender.frameId === 0 && hasOpenOrPendingPiP(senderTab.id)) {
+        tabChange(senderTab);
       }
-      break;
-    case 'documentPiPClose':
-      state.audiblePiP.delete(sender.tab.id);
       break;
     case 'micStart':
       if (hasProperty(options, 'pauseonmic') && !hasTabSharingState)
-        onMicStart(sender.tab, message.userActivation);
+        onMicStart(senderTab, message.userActivation);
       break;
     case 'micStop':
       if (hasTabSharingState) break;
-      if ((await send(sender.tab.id, 'hasMic')) === 'true') break;
-      onMicStop(sender.tab.id);
+      if ((await send(senderTab.id, 'hasMic')) === 'true') break;
+      onMicStop(senderTab.id);
       break;
     case 'webaudio':
       if (
         hasProperty(options, 'webaudio') &&
-        !state.media.has(sender.tab.id) &&
-        (sender.tab.audible || state.audiblePiP.has(sender.tab.id))
+        !state.media.has(senderTab.id) &&
+        (senderTab.audible ||
+          sender.tab.audible ||
+          state.audiblePiP.has(senderTab.id))
       ) {
-        const id = sender.tab.id;
+        const id = senderTab.id;
         if (pendingWebAudio.has(id)) clearTimeout(pendingWebAudio.get(id));
         pendingWebAudio.set(
           id,
@@ -400,6 +469,11 @@ chrome.tabs.onReplaced.addListener(async (newId, oldId) => {
   if (state.ignoredTabs.has(oldId)) {
     state.ignoredTabs.add(newId);
     state.ignoredTabs.delete(oldId);
+  }
+  for (const [pipId, openerId] of state.pipOpeners) {
+    if (pipId === oldId || openerId === oldId) {
+      state.pipOpeners.delete(pipId);
+    }
   }
   state.audiblePiP.delete(oldId);
   state.micTabs.delete(oldId);
@@ -492,19 +566,40 @@ let tabChangeSeq = 0;
 let tabChangeApplied = 0;
 
 async function tabChange(tab) {
-  if (state.ignoredTabs.has(tab.id)) return;
+  const mappedOpenerId = state.pipOpeners.get(tab.id);
+  const targetId = mappedOpenerId ?? tab.id;
+  if (state.ignoredTabs.has(targetId)) return;
 
-  if (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
+  if (
+    mappedOpenerId === undefined &&
+    state.autoPauseWindow !== null &&
+    state.autoPauseWindow !== tab.windowId
+  )
     return;
 
   const seq = ++tabChangeSeq;
-  // documentPictureInPicture windows get focus like a tab; the opener tab reports that with tabFocus instead.
-  if (
+  if (mappedOpenerId !== undefined) {
+    const pipId = tab.id;
+    try {
+      tab = await chrome.tabs.get(mappedOpenerId);
+    } catch {
+      state.pipOpeners.delete(pipId);
+      save();
+      return;
+    }
+    if (
+      state.autoPauseWindow !== null &&
+      state.autoPauseWindow !== tab.windowId
+    )
+      return;
+  } else if (
+    // Fallback before pairing completes for a newly created documentPictureInPicture window.
     (!tab.url || tab.url === 'about:blank') &&
     !state.media.has(tab.id) &&
-    (await send(tab.id, 'documentPiP')) === 'true'
-  )
+    (await sendRaw(tab.id, 'documentPiP')) === 'true'
+  ) {
     return;
+  }
   // A newer tab change was applied while waiting.
   if (seq < tabChangeApplied) return;
   tabChangeApplied = seq;
@@ -572,7 +667,6 @@ chrome.windows.onFocusChanged.addListener(async (id) => {
     focusTimer = null;
   }
   if (id === chrome.windows.WINDOW_ID_NONE) return;
-  if (state.autoPauseWindow !== null && state.autoPauseWindow !== id) return;
   // Delay handling window focus so cross-window tab switches (where window focus
   // fires before the target tab activates) don't briefly resume the old active media tab.
   focusTimer = setTimeout(async () => {
@@ -761,7 +855,38 @@ chrome.tabs.onActivated.addListener(async (info) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await initializationCompletePromise;
-  setTimeout(() => {
+  const openerId = state.pipOpeners.get(tabId);
+  if (openerId !== undefined) {
+    state.pipOpeners.delete(tabId);
+    state.audiblePiP.delete(openerId);
+    save();
+  } else {
+    const pipId = getPiPTabId(tabId);
+    if (pipId !== null) state.pipOpeners.delete(pipId);
+  }
+  setTimeout(async () => {
+    if (openerId !== undefined) {
+      if (state.media.has(openerId) && !(await isPlaying(openerId))) {
+        remove(openerId);
+      } else if (state.otherTabs.has(openerId)) {
+        try {
+          const openerTab = await chrome.tabs.get(openerId);
+          if (!openerTab.audible) {
+            state.otherTabs.delete(openerId);
+            onPause(openerId);
+          }
+        } catch {
+          remove(openerId);
+        }
+      }
+      if (
+        !hasTabSharingState &&
+        state.micTabs.has(openerId) &&
+        (await send(openerId, 'hasMic')) !== 'true'
+      ) {
+        onMicStop(openerId);
+      }
+    }
     state.ignoredTabs.delete(tabId);
     state.audiblePiP.delete(tabId);
     state.micTabs.delete(tabId);
@@ -789,16 +914,93 @@ function remove(tabId) {
   onPause(tabId);
 }
 
+function handlePiPAudible(openerTab, audible) {
+  const openerId = openerTab.id;
+  if (audible) {
+    state.audiblePiP.add(openerId);
+    if ((state.locked || state.manualPaused) && state.media.has(openerId)) {
+      pause(openerId);
+      return;
+    }
+    const hadMedia = state.media.has(openerId);
+    // Allow the opener (and PiP subframes) to check shadow DOM and WebAudio.
+    send(openerId, 'audible', !hadMedia && hasProperty(options, 'webaudio'));
+    if (!hadMedia) {
+      state.otherTabs.add(openerId);
+    }
+    if (hasProperty(options, 'ignoreshort') && state.otherTabs.has(openerId)) {
+      if (pendingAudible.has(openerId))
+        clearTimeout(pendingAudible.get(openerId));
+      pendingAudible.set(
+        openerId,
+        setTimeout(async () => {
+          pendingAudible.delete(openerId);
+          if (state.otherTabs.has(openerId)) {
+            try {
+              onPlay(await chrome.tabs.get(openerId));
+            } catch {}
+          }
+        }, shortMediaDebounce)
+      );
+    } else {
+      onPlay(openerTab);
+    }
+  } else {
+    state.audiblePiP.delete(openerId);
+    if (openerTab.audible) return;
+    if (pendingAudible.has(openerId)) {
+      clearTimeout(pendingAudible.get(openerId));
+      pendingAudible.delete(openerId);
+    }
+    if (pendingWebAudio.has(openerId)) {
+      clearTimeout(pendingWebAudio.get(openerId));
+      pendingWebAudio.delete(openerId);
+    }
+    state.otherTabs.delete(openerId);
+    if (state.media.has(openerId)) send(openerId, 'inaudible');
+    onPause(openerId);
+  }
+}
+
 // Detect changes to audible status of tabs
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await initializationCompletePromise;
   // documentPictureInPicture windows have their own windowId and can be their own audible tab;
-  // their media is tracked by the opener tab.
+  // their media is tracked under the opener tab.
+  const openerId = state.pipOpeners.get(tabId);
+  if (openerId !== undefined) {
+    let openerTab;
+    try {
+      openerTab = await chrome.tabs.get(openerId);
+    } catch {
+      state.pipOpeners.delete(tabId);
+      save();
+      return;
+    }
+    if (
+      state.autoPauseWindow !== null &&
+      state.autoPauseWindow !== openerTab.windowId
+    )
+      return;
+    if (state.ignoredTabs.has(openerId)) return;
+    if (typeof changeInfo.sharingState?.microphone === 'boolean') {
+      if (changeInfo.sharingState.microphone) {
+        if (hasProperty(options, 'pauseonmic')) onMicStart(openerTab, true);
+      } else if (!openerTab.sharingState?.microphone) {
+        onMicStop(openerId);
+      }
+    }
+    if (hasProperty(changeInfo, 'audible')) {
+      handlePiPAudible(openerTab, changeInfo.audible);
+    }
+    save();
+    return;
+  }
   if (
     hasProperty(changeInfo, 'audible') &&
     (!tab.url || tab.url === 'about:blank') &&
     !state.media.has(tabId) &&
-    (await send(tabId, 'documentPiPAudible', changeInfo.audible)) === 'true'
+    (await sendRaw(tabId, 'documentPiP')) === 'true'
   )
     return;
   if (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
@@ -940,10 +1142,22 @@ async function Broadcast(message) {
   });
 }
 
-async function send(id, message, body = '') {
+async function sendRaw(id, message, body = '') {
   try {
     return await chrome.tabs.sendMessage(id, {type: message, body: body});
   } catch {}
+}
+
+async function send(id, message, body = '') {
+  const pipId = getPiPTabId(id);
+  if (pipId !== null && message !== 'documentPiP') {
+    const [res, pipRes] = await Promise.all([
+      sendRaw(id, message, body),
+      sendRaw(pipId, message, body)
+    ]);
+    return res === 'true' || pipRes === 'true' ? 'true' : res;
+  }
+  return await sendRaw(id, message, body);
 }
 
 async function tabTest(id, test) {
@@ -1032,7 +1246,6 @@ function updateContentScripts() {
     .then(async () => {
       await initializationCompletePromise;
       const p = await chrome.permissions.getAll();
-      await updateActionPopup(p);
       await chrome.scripting.unregisterContentScripts();
       if (p.origins.length < 1) return;
       const mainExclude = exclude

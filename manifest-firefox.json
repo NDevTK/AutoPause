@@ -77,7 +77,8 @@
     }
   },
   "action": {
-    "default_title": "Open Settings"
+    "default_title": "Open Settings",
+    "default_popup": "options.html"
   },
   "options_ui": {
     "page": "options.html",

@@ -29,7 +29,10 @@ var excludeList = [];
 var currentSitePattern = null;
 var currentTab = null;
 var canRequestAccess = false;
-const isPopup = new URLSearchParams(location.search).has('popup');
+const isPopupView = Boolean(
+  chrome.extension?.getViews?.({type: 'popup'})?.includes(window)
+);
+if (isPopupView) document.documentElement.classList.add('popup');
 var sessionState = {
   ignoredTabs: [],
   backgroundaudio: [],
@@ -63,9 +66,10 @@ function syncSiteExcludeCheckbox() {
 
 function syncRequestAccessVisibility() {
   const requestAccess = document.getElementById('requestaccess');
-  if (requestAccess)
-    requestAccess.hidden =
-      !canRequestAccess || hasProperty(options, 'nopermission');
+  const tabActions = document.getElementById('tabactions');
+  const show = canRequestAccess && !hasProperty(options, 'nopermission');
+  if (requestAccess) requestAccess.hidden = !show;
+  if (tabActions) tabActions.hidden = !show;
 }
 
 function syncTabContext() {
@@ -103,7 +107,6 @@ chrome.storage.sync.get(['options', 'exclude'], (result) => {
 chrome.storage.onChanged.addListener((result, areaName) => {
   if (areaName === 'session') {
     if (
-      isPopup &&
       typeof result.state === 'object' &&
       result.state !== null &&
       typeof result.state.newValue === 'object' &&
@@ -144,24 +147,14 @@ chrome.storage.onChanged.addListener((result, areaName) => {
   }
 });
 
-if (isPopup) {
-  document.documentElement.classList.add('popup');
-  const tabContext = document.getElementById('tabcontext');
+{
   const manualPause = document.getElementById('manualpause');
-  const openOptions = document.getElementById('openoptions');
-  tabContext.hidden = false;
-
   manualPause.onclick = () => {
     chrome.runtime.sendMessage({
       type: 'manualpause',
       enabled: manualPause.checked
     });
   };
-
-  openOptions.addEventListener('click', () => {
-    chrome.runtime.openOptionsPage();
-    window.close();
-  });
 
   chrome.storage.session.get('state', (result) => {
     if (typeof result.state === 'object' && result.state !== null) {
@@ -170,12 +163,20 @@ if (isPopup) {
     }
   });
 
-  chrome.tabs.query({active: true, currentWindow: true}, ([tab]) => {
-    if (!tab || typeof tab.id !== 'number') {
-      document.getElementById('tabcontrols').hidden = true;
+  Promise.all([
+    chrome.tabs.query({active: true, currentWindow: true}),
+    new Promise((resolve) => chrome.tabs.getCurrent(resolve))
+  ]).then(([[tab], selfTab]) => {
+    if (
+      !tab ||
+      typeof tab.id !== 'number' ||
+      tab.url?.startsWith(location.origin) ||
+      (!isPopupView && (!selfTab || selfTab.id === tab.id))
+    ) {
       return;
     }
     currentTab = tab;
+    document.getElementById('tabcontrols').hidden = false;
     const tabIgnore = document.getElementById('tabignore');
     const tabBackground = document.getElementById('tabbackground');
     const winAutoPause = document.getElementById('winautopause');

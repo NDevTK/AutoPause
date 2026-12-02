@@ -1120,7 +1120,11 @@ async function updateExtensionScripts() {
       async () => {
         if (isUrlExcluded(tab.url, unsupportedScripts)) return;
         await injectOptionalScripts(tab);
-        if (!hasTabSharingState && hasProperty(options, 'pauseonmic')) {
+        if (
+          !hasTabSharingState &&
+          hasProperty(options, 'pauseonmic') &&
+          !state.micTabs.has(tab.id)
+        ) {
           send(tab.id, 'syncMic');
         }
         if (

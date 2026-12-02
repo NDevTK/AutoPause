@@ -37,13 +37,15 @@ var sessionState = {
   manualPaused: false
 };
 
-// User presses enter
-window.addEventListener('keyup', (event) => {
-  if (event.key === 'Enter') {
-    event.preventDefault();
-    permissionUpdate();
-  }
-});
+// User presses enter in site inputs
+for (const input of [userinput, exclude]) {
+  input.addEventListener('keyup', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      permissionUpdate();
+    }
+  });
+}
 
 document.getElementById('savepermissions').addEventListener('click', () => {
   permissionUpdate();

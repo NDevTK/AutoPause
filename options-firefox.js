@@ -22,14 +22,16 @@ function commandsUpdate() {
   });
 }
 
-window.addEventListener('keyup', (event) => {
-  if (event.key === 'Enter') {
+shortcuts.addEventListener('keyup', (event) => {
+  if (event.key === 'Enter' && event.target.tagName === 'INPUT') {
     event.preventDefault();
     commandsUpdate();
   }
 });
 
-getCommands();
+if (!new URLSearchParams(location.search).has('popup')) {
+  getCommands();
+}
 
 async function getCommands() {
   commands = await browser.commands.getAll();

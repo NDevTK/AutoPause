@@ -5,9 +5,14 @@ var Targets = new WeakSet();
 
 var Elements = new Map();
 
-if (window.documentPictureInPicture)
+var hasDocumentPiP = Boolean(
+  window === window.top && window.documentPictureInPicture?.window
+);
+
+if (window === window.top && window.documentPictureInPicture)
   documentPictureInPicture.addEventListener('enter', (event) => {
     if (event.isTrusted && event instanceof DocumentPictureInPictureEvent) {
+      hasDocumentPiP = true;
       const pipDoc = event.window.document;
       // Track media in the top documentPictureInPicture window from the opener tab.
       addListener(pipDoc);
@@ -46,6 +51,7 @@ if (window.documentPictureInPicture)
       event.window.addEventListener(
         'pagehide',
         () => {
+          hasDocumentPiP = false;
           send('documentPiPClose');
           // Give the page's pagehide handlers and browser window teardown time to finish; pruneDead() guards the gap.
           setTimeout(() => {
@@ -496,7 +502,10 @@ function send(message, body = '', duration) {
 window.addEventListener(
   'pagehide',
   () => {
-    if (window.documentPictureInPicture) send('documentPiPClose');
+    if (hasDocumentPiP || window.documentPictureInPicture?.window) {
+      hasDocumentPiP = false;
+      send('documentPiPClose');
+    }
     send('pause');
   },
   {

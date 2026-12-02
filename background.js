@@ -334,13 +334,12 @@ chrome.windows.onFocusChanged.addListener(async (id) => {
     focusTimer = null;
     const seq = tabChangeSeq;
     try {
-      const win = await chrome.windows.get(id, {populate: true});
-      if (!win.focused || seq !== tabChangeSeq) return;
-      const tab = win.tabs?.find((t) => t.active);
-      if (tab) {
-        await tabChange(tab);
-        save();
-      }
+      const [win, [tab]] = await Promise.all([
+        chrome.windows.get(id),
+        chrome.tabs.query({active: true, windowId: id})
+      ]);
+      if (!win.focused || !tab || seq !== tabChangeSeq) return;
+      await tabChange(tab);
     } catch {}
   }, 200);
 });

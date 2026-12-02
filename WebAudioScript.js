@@ -11,36 +11,6 @@
 
   const connected = new WeakSet();
 
-  function notify(ctx) {
-    try {
-      if (!(ctx instanceof NativeAudioContext)) return;
-      window.dispatchEvent(
-        new MouseEvent('autopauseextension-webaudio', {relatedTarget: ctx})
-      );
-    } catch {
-      // Extension errors should not affect the API.
-    }
-  }
-
-  const Proto = NativeAudioContext.prototype;
-  for (const method of ['resume', 'suspend', 'close']) {
-    const orig = Proto[method];
-    if (typeof orig === 'function') {
-      Proto[method] = function () {
-        const res = orig.apply(this, arguments);
-        try {
-          if (connected.has(this)) {
-            Promise.resolve(res).then(
-              () => notify(this),
-              () => {}
-            );
-          }
-        } catch {}
-        return res;
-      };
-    }
-  }
-
   const connect = window.AudioNode.prototype.connect;
   window.AudioNode.prototype.connect = function (dest) {
     const res = connect.apply(this, arguments);
@@ -52,13 +22,17 @@
         !(
           window.MediaElementAudioSourceNode &&
           this instanceof window.MediaElementAudioSourceNode
-        )
+        ) &&
+        !connected.has(ctx)
       ) {
-        const first = !connected.has(ctx);
         connected.add(ctx);
-        if (first) notify(ctx);
+        window.dispatchEvent(
+          new MouseEvent('autopauseextension-webaudio', {relatedTarget: ctx})
+        );
       }
-    } catch {}
+    } catch {
+      // Extension errors should not affect the API.
+    }
     return res;
   };
 })();

@@ -48,7 +48,6 @@ if (window === window.top && window.documentPictureInPicture)
         'autopauseextension-audible',
         () => {
           checkShadow(pipDoc);
-          activateWebAudio();
           send('documentPiPAudible', true);
         },
         {
@@ -150,7 +149,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       break;
     case 'audible':
       checkShadow();
-      activateWebAudio();
+      if (message.body === true) activateWebAudio();
       break;
     case 'inaudible':
       deactivateSilentWebAudio();
@@ -318,8 +317,6 @@ var trackStateGetter = window.MediaStreamTrack
 var trackGetSettings = window.MediaStreamTrack?.prototype?.getSettings;
 var mediaDevicesObj = navigator.mediaDevices;
 var enumerateDevicesFn = window.MediaDevices?.prototype?.enumerateDevices;
-var permissionsObj = navigator.permissions;
-var permissionsQueryFn = window.Permissions?.prototype?.query;
 
 var audioCtxProto = (
   window.BaseAudioContext ||
@@ -570,12 +567,6 @@ async function onMicHandoff(event) {
   )
     return;
   try {
-    if (permissionsObj && permissionsQueryFn) {
-      const perm = await permissionsQueryFn.call(permissionsObj, {
-        name: 'microphone'
-      });
-      if (perm?.state === 'denied') return;
-    }
     const devices = await enumerateDevicesFn.call(mediaDevicesObj);
     if (
       !devices.some((d) => d.kind === 'audioinput' && d.deviceId === deviceId)
@@ -620,11 +611,7 @@ function syncAudioContext(ctx, data, ev) {
 function onWebAudioHandoff(event) {
   const ctx = event.relatedTarget;
   const win = event.currentTarget;
-  if (!isAudioContext(ctx)) return;
-  if (AudioContexts.has(ctx)) {
-    syncAudioContext(ctx, AudioContexts.get(ctx));
-    return;
-  }
+  if (!isAudioContext(ctx) || AudioContexts.has(ctx)) return;
   const st = getAudioCtxState(ctx, win);
   if (!st || st === 'closed') return;
   const controller = new AbortController();

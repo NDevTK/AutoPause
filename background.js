@@ -1,11 +1,15 @@
 'use strict';
-/* global chrome */
+/* global chrome, browser */
 var state = {};
 
 const resumelimit = 5;
 const shortMediaDuration = 3; // seconds
 const shortMediaDebounce = 5000; // ms, for tabs without content script access
 const pendingAudible = new Map();
+const pendingWebAudio = new Map();
+const hasTabSharingState =
+  typeof browser !== 'undefined' &&
+  typeof browser.runtime?.getBrowserInfo === 'function';
 let focusTimer = null;
 const setItems = [
   'media',
@@ -68,8 +72,6 @@ async function restore() {
     for (let value of setItems) {
       result.state[value] = new Set(result.state[value]);
     }
-    state.manualPaused = Boolean(result.state.manualPaused);
-    result.state.manualPaused = state.manualPaused;
     state = Object.assign(state, result.state);
   }
   let result2 = await chrome.storage.sync.get(['options', 'exclude']);
@@ -102,11 +104,13 @@ chrome.storage.onChanged.addListener((result, areaName) => {
       hasProperty(prevOptions, 'webaudio') !== hasProperty(options, 'webaudio');
     if (micChanged) {
       if (hasProperty(options, 'pauseonmic')) {
-        chrome.tabs.query({}, (tabs) => {
-          for (const tab of tabs) {
-            if (tab.sharingState?.microphone) onMicStart(tab, true);
-          }
-        });
+        if (hasTabSharingState) {
+          chrome.tabs.query({}, (tabs) => {
+            for (const tab of tabs) {
+              if (tab.sharingState?.microphone) onMicStart(tab, true);
+            }
+          });
+        }
       } else if (state.micTabs.size > 0) {
         for (const id of [...state.micTabs]) onMicStop(id);
       }
@@ -165,11 +169,8 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   }
 });
 
-chrome.runtime.onStartup.addListener(async () => {
-  await initializationCompletePromise;
-  updateBadge();
-  updateActionPopup();
-});
+// Wake the service worker on browser startup so restore() configures the popup and badge.
+chrome.runtime.onStartup.addListener(() => initializationCompletePromise);
 
 chrome.action.onClicked.addListener(async () => {
   await updateActionPopup();
@@ -225,22 +226,20 @@ function setAutoPauseWindowId(
 function setManualPaused(enabled = !state.manualPaused) {
   if (enabled) {
     state.manualPaused = true;
-    if (state.mediaPlaying !== null) {
-      state.lastToggled = state.mediaPlaying;
-      state.mediaPlaying = null;
-    }
+    state.lastToggled = state.mediaPlaying;
+    state.mediaPlaying = null;
     updateBadge();
     pauseAll();
   } else {
     state.manualPaused = false;
     updateBadge();
-    const result =
+    const fromToggled =
       state.lastToggled !== null &&
       state.media.has(state.lastToggled) &&
-      !state.ignoredTabs.has(state.lastToggled)
-        ? state.lastToggled
-        : getResumeTab();
+      !state.ignoredTabs.has(state.lastToggled);
+    const result = fromToggled ? state.lastToggled : getResumeTab();
     state.lastToggled = null;
+    if (!fromToggled && hasProperty(options, 'disableresume')) return;
     if (
       hasProperty(options, 'multipletabs') &&
       state.backgroundaudio.size === 0 &&
@@ -343,7 +342,11 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       // Security: Can be faked by the website, but onPlay still applies denyPlay to this tab.
       if (message.body === true) {
         state.audiblePiP.add(sender.tab.id);
-        if (state.media.has(sender.tab.id)) onPlay(sender.tab);
+        if (state.media.has(sender.tab.id)) {
+          onPlay(sender.tab);
+        } else if (hasProperty(options, 'webaudio')) {
+          send(sender.tab.id, 'audible', true);
+        }
       } else if (message.body === false) {
         state.audiblePiP.delete(sender.tab.id);
         if (state.media.has(sender.tab.id) && !sender.tab.audible) {
@@ -356,14 +359,11 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       state.audiblePiP.delete(sender.tab.id);
       break;
     case 'micStart':
-      if (
-        hasProperty(options, 'pauseonmic') &&
-        !hasProperty(sender.tab, 'sharingState')
-      )
+      if (hasProperty(options, 'pauseonmic') && !hasTabSharingState)
         onMicStart(sender.tab, message.userActivation);
       break;
     case 'micStop':
-      if (hasProperty(sender.tab, 'sharingState')) break;
+      if (hasTabSharingState) break;
       if ((await send(sender.tab.id, 'hasMic')) === 'true') break;
       onMicStop(sender.tab.id);
       break;
@@ -374,13 +374,20 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
         (sender.tab.audible || state.audiblePiP.has(sender.tab.id))
       ) {
         const id = sender.tab.id;
-        setTimeout(async () => {
-          if (!hasProperty(options, 'webaudio') || state.media.has(id)) return;
-          try {
-            const tab = await chrome.tabs.get(id);
-            if (tab.audible || state.audiblePiP.has(id)) send(id, 'audible');
-          } catch {}
-        }, 2100);
+        if (pendingWebAudio.has(id)) clearTimeout(pendingWebAudio.get(id));
+        pendingWebAudio.set(
+          id,
+          setTimeout(async () => {
+            pendingWebAudio.delete(id);
+            if (!hasProperty(options, 'webaudio') || state.media.has(id))
+              return;
+            try {
+              const tab = await chrome.tabs.get(id);
+              if (tab.audible || state.audiblePiP.has(id))
+                send(id, 'audible', true);
+            } catch {}
+          }, 2100)
+        );
       }
       break;
   }
@@ -636,15 +643,7 @@ async function runCommand(command) {
       Broadcast('Forward');
       break;
     case 'togglePlayback':
-      if (state.manualPaused) {
-        setManualPaused(false);
-      } else if (state.mediaPlaying === null && getResumeTab() !== null) {
-        const result = getResumeTab();
-        state.mediaPlaying = result;
-        play(result, true);
-      } else {
-        setManualPaused(true);
-      }
+      setManualPaused();
       break;
     case 'next':
       Broadcast('next');
@@ -716,6 +715,10 @@ function switchMedia(force = false) {
 }
 
 function autoResume(id) {
+  if (state.locked || state.manualPaused) {
+    if (id === state.mediaPlaying) state.mediaPlaying = null;
+    return;
+  }
   if (state.micTabs.size > 0) {
     if (id === state.mediaPlaying) {
       state.mediaPlaying = [...state.micTabs][state.micTabs.size - 1];
@@ -725,9 +728,7 @@ function autoResume(id) {
   if (
     hasProperty(options, 'disableresume') ||
     state.media.size === 0 ||
-    (state.otherTabs.size > 0 && !hasProperty(options, 'ignoreother')) ||
-    state.locked ||
-    state.manualPaused
+    (state.otherTabs.size > 0 && !hasProperty(options, 'ignoreother'))
   ) {
     if (id === state.mediaPlaying) state.mediaPlaying = null;
     return;
@@ -779,6 +780,10 @@ function remove(tabId) {
   if (pendingAudible.has(tabId)) {
     clearTimeout(pendingAudible.get(tabId));
     pendingAudible.delete(tabId);
+  }
+  if (pendingWebAudio.has(tabId)) {
+    clearTimeout(pendingWebAudio.get(tabId));
+    pendingWebAudio.delete(tabId);
   }
   onPause(tabId);
 }
@@ -837,7 +842,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     // If no play message was received from the content script, assume there's no permission.
     if (!state.media.has(tabId)) {
       // Allow the media to check its shadow DOM.
-      send(tabId, 'audible');
+      send(tabId, 'audible', hasProperty(options, 'webaudio'));
       state.otherTabs.add(tabId);
       if (hasProperty(options, 'ask'))
         chrome.permissions.addHostAccessRequest({tabId: tabId});
@@ -860,6 +865,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     if (pendingAudible.has(tabId)) {
       clearTimeout(pendingAudible.get(tabId));
       pendingAudible.delete(tabId);
+    }
+    if (pendingWebAudio.has(tabId)) {
+      clearTimeout(pendingWebAudio.get(tabId));
+      pendingWebAudio.delete(tabId);
     }
     state.otherTabs.delete(tabId);
     // Moving media into documentPictureInPicture can make the opener tab inaudible while its PiP tab is audible.
@@ -1015,11 +1024,6 @@ function isUrlExcluded(url, extra = []) {
   });
 }
 
-async function supportsTabSharingState() {
-  const [tab] = await chrome.tabs.query({});
-  return Boolean(tab && hasProperty(tab, 'sharingState'));
-}
-
 let scriptUpdateQueue = Promise.resolve();
 
 function updateContentScripts() {
@@ -1030,7 +1034,6 @@ function updateContentScripts() {
       await updateActionPopup(p);
       await chrome.scripting.unregisterContentScripts();
       if (p.origins.length < 1) return;
-      const hasSharingState = await supportsTabSharingState();
       const mainExclude = exclude
         .concat(unsupportedScripts)
         .concat(unsupportedWindowScripts);
@@ -1055,7 +1058,7 @@ function updateContentScripts() {
           world: 'MAIN'
         }
       ];
-      if (hasProperty(options, 'pauseonmic') && !hasSharingState) {
+      if (hasProperty(options, 'pauseonmic') && !hasTabSharingState) {
         scripts.push({
           id: 'MicrophoneScript',
           js: ['MicrophoneScript.js'],
@@ -1088,7 +1091,7 @@ function updateContentScripts() {
 async function injectOptionalScripts(tab) {
   if (isUrlExcluded(tab.url, unsupportedWindowScripts)) return;
   const files = [];
-  if (hasProperty(options, 'pauseonmic') && !hasProperty(tab, 'sharingState')) {
+  if (hasProperty(options, 'pauseonmic') && !hasTabSharingState) {
     files.push('MicrophoneScript.js');
   }
   if (hasProperty(options, 'webaudio')) files.push('WebAudioScript.js');
@@ -1121,7 +1124,7 @@ async function updateExtensionScripts() {
           tab.audible &&
           !state.media.has(tab.id)
         ) {
-          send(tab.id, 'audible');
+          send(tab.id, 'audible', true);
         }
       },
       async () => {

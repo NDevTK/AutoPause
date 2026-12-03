@@ -7,21 +7,50 @@
     <script type="module" src="options.js"></script>
   </head>
   <body>
-    <section id="tabcontext" class="card">
-      <h2>Quick Controls</h2>
-      <div id="tabcontrols" hidden>
+    <div id="liveaudiobar" class="card live-bar" hidden>
+      <div class="live-statuses">
+        <span id="micstatus" class="status-pill status-warn" hidden
+          >Mic active — holding resume</span
+        >
+        <span id="audiostatus" class="status-pill status-ok" hidden
+          >Audio playing in another tab</span
+        >
+      </div>
+      <button id="gotoaudible" type="button" class="btn-subtle" hidden>
+        Go to audible tab
+      </button>
+    </div>
+
+    <section id="tabcontext" class="card" hidden>
+      <div class="card-header">
+        <h2>This Tab</h2>
+        <span id="tabstatus" class="status-pill" hidden></span>
+      </div>
+      <div id="tabactions" class="actions tab-actions" hidden>
+        <button id="requestaccess" type="button" hidden>
+          Ask for permission on this tab
+        </button>
+        <button id="focusallowed" type="button" class="btn-subtle" hidden>
+          Allow a site…
+        </button>
+        <button id="revokeaccess" type="button" class="btn-subtle" hidden>
+          Revoke host access
+        </button>
+      </div>
+      <div id="tabcontrols">
         <div class="option-row">
           <label for="tabignore">Ignore this tab</label>
           <input type="checkbox" id="tabignore" />
         </div>
         <div class="option-row">
-          <label for="tabbackground"
-            >Set tab to play when nothing else is</label
-          >
+          <label for="tabbackground">
+            Play in background
+            <span class="hint">Play this tab when nothing else is playing</span>
+          </label>
           <input type="checkbox" id="tabbackground" />
         </div>
         <div class="option-row">
-          <label for="winautopause">Limit AutoPause usage to this window</label>
+          <label for="winautopause">Limit AutoPause to this window</label>
           <input type="checkbox" id="winautopause" />
         </div>
         <div id="siteexcluderow" class="option-row" hidden>
@@ -29,9 +58,17 @@
           <input type="checkbox" id="siteexclude" />
         </div>
       </div>
+    </section>
+
+    <section id="globalpausecard" class="card global-card">
       <div class="option-row">
         <label for="manualpause">
-          Block all media playback
+          <span class="row-title">
+            Block all media playback
+            <span id="globalpausestatus" class="status-pill status-warn" hidden
+              >Active</span
+            >
+          </span>
           <span class="hint"
             >Pauses and blocks all media until turned off or browser
             closes</span
@@ -39,145 +76,252 @@
         </label>
         <input type="checkbox" id="manualpause" />
       </div>
-      <div id="tabactions" class="actions" hidden>
-        <button id="requestaccess" type="button" hidden>
-          Ask for permission on this tab
-        </button>
-      </div>
     </section>
 
-    <section class="card">
-      <h1>Permissions</h1>
-      <p class="subtitle">
-        Host access is needed to pause, resume, and skip media without
-        discarding tabs. Detecting audible tabs works without host access.
-      </p>
-      <label class="field" for="userinput">
-        <span>Allowed sites (space separated)</span>
-        <input
-          id="userinput"
-          placeholder="Examples: youtube or <all_urls> or https://*.youtube.com/* https://soundcloud.com/*" />
-      </label>
-      <label class="field" for="exclude">
-        <span>Excluded sites (space separated)</span>
-        <input
-          id="exclude"
-          placeholder="Examples: zoom or https://meet.google.com/* https://discord.com/* https://teams.live.com/*" />
-      </label>
-      <p id="permissionerror" class="error" role="alert" hidden></p>
-      <div class="actions">
-        <button id="savepermissions" type="button">Save sites</button>
-        <span class="hint">Or press Enter after editing</span>
-      </div>
-    </section>
+    <details id="permissionssection" class="card collapsible" open>
+      <summary>
+        <span class="summary-title">
+          <h1>Permissions</h1>
+          <span id="permissionsbadge" class="badge" hidden></span>
+        </span>
+      </summary>
+      <div class="section-body">
+        <div class="subtitle-row">
+          <p class="subtitle">
+            Host access is needed to pause, resume, and skip media without
+            discarding tabs. Detecting audible tabs works without it.
+          </p>
+          <button id="allowall" type="button" class="btn-subtle" hidden>
+            Allow all sites
+          </button>
+        </div>
 
-    <section class="card">
-      <h2>Playback &amp; Resume</h2>
-      <div class="option-row">
-        <label for="disableresume">Disable automatic resume</label>
-        <input type="checkbox" id="disableresume" />
-      </div>
-      <div class="option-row">
-        <label for="noauto">Limit resume to the active and marked tabs</label>
-        <input type="checkbox" id="noauto" />
-      </div>
-      <div class="option-row">
-        <label for="resumelimit"
-          >Don't resume old media that's 5 plays old</label
-        >
-        <input type="checkbox" id="resumelimit" />
-      </div>
-      <div class="option-row">
-        <label for="pauseoninactive">
-          Pause media on tab change and limit resume to the active and marked
-          tabs
-        </label>
-        <input type="checkbox" id="pauseoninactive" />
-      </div>
-      <div class="option-row">
-        <label for="ignoretabchange">Ignore tab changes</label>
-        <input type="checkbox" id="ignoretabchange" />
-      </div>
-      <div class="option-row">
-        <label for="allowactive"
-          >Don't automatically pause active windows</label
-        >
-        <input type="checkbox" id="allowactive" />
-      </div>
-      <div class="option-row">
-        <label for="muteonpause">
-          Mute tab when paused (unmuting resumes it without switching tabs)
-        </label>
-        <input type="checkbox" id="muteonpause" />
-      </div>
-      <div class="option-row">
-        <label for="multipletabs">Resume multiple tabs (old behavior)</label>
-        <input type="checkbox" id="multipletabs" />
-      </div>
-      <div class="option-row">
-        <label for="permediapause">
-          Pause per media element instead of per tab (breaks some sites)
-        </label>
-        <input type="checkbox" id="permediapause" />
-      </div>
-    </section>
+        <div class="field">
+          <label class="field-label" for="userinput">Allowed sites</label>
+          <div id="allowedchips" class="chips" aria-label="Allowed sites"></div>
+          <p id="allurlshint" class="hint" hidden>
+            Host access is enabled on all sites. Add exceptions under Excluded
+            sites below, or remove "All sites" to restrict access.
+          </p>
+          <div id="allowedinputrow" class="input-row">
+            <input
+              id="userinput"
+              type="text"
+              list="allowedpresets"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Add site: youtube, soundcloud.com, *.zoom.us" />
+            <button id="addallowed" type="button" disabled>Add</button>
+          </div>
+          <datalist id="allowedpresets"></datalist>
+        </div>
 
-    <section class="card">
-      <h2>Detection &amp; Sources</h2>
-      <div class="option-row">
-        <label for="ignoreother"
-          >Ignore media from tabs without permission</label
-        >
-        <input type="checkbox" id="ignoreother" />
+        <div class="field">
+          <label class="field-label" for="exclude">Excluded sites</label>
+          <div
+            id="excludechips"
+            class="chips"
+            aria-label="Excluded sites"
+            hidden></div>
+          <div class="input-row">
+            <input
+              id="exclude"
+              type="text"
+              list="excludepresets"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Exclude site: meet.google.com, discord, zoom" />
+            <button id="addexclude" type="button" disabled>Add</button>
+          </div>
+          <datalist id="excludepresets"></datalist>
+        </div>
+
+        <div id="permissionerror" class="error-box" role="alert" hidden>
+          <span id="permissionerrortext" class="error-text"></span>
+          <button
+            id="permissionsuggest"
+            type="button"
+            class="btn-subtle"
+            hidden></button>
+        </div>
       </div>
-      <div class="option-row">
-        <label for="ignoreshort">
-          Ignore short media under 3 seconds (e.g. notification sounds)
-        </label>
-        <input type="checkbox" id="ignoreshort" />
+    </details>
+
+    <details id="playbacksection" class="card collapsible" open>
+      <summary>
+        <span class="summary-title">
+          <h2>Playback &amp; Resume</h2>
+          <span id="playbackcount" class="badge" hidden></span>
+        </span>
+      </summary>
+      <div class="section-body">
+        <div class="option-group">
+          <div class="group-label">Pause behavior</div>
+          <div class="option-row">
+            <label for="muteonpause">
+              Mute tab when paused
+              <span class="hint"
+                >Unmuting the tab resumes it without switching tabs</span
+              >
+            </label>
+            <input type="checkbox" id="muteonpause" />
+          </div>
+          <div class="option-row">
+            <label for="allowactive"
+              >Don't automatically pause active windows</label
+            >
+            <input type="checkbox" id="allowactive" />
+          </div>
+          <div class="option-row">
+            <label for="permediapause">
+              Pause per media element instead of per tab
+              <span class="hint">Experimental — may break some sites</span>
+            </label>
+            <input type="checkbox" id="permediapause" />
+          </div>
+        </div>
+
+        <div class="option-group">
+          <div class="group-label">Tab switching</div>
+          <div class="option-row">
+            <label for="ignoretabchange">
+              Ignore tab changes
+              <span class="hint"
+                >Don't pause or resume media when switching tabs</span
+              >
+            </label>
+            <input type="checkbox" id="ignoretabchange" />
+          </div>
+          <div class="option-row">
+            <label for="pauseoninactive">
+              Pause media on tab switch
+              <span class="hint"
+                >Also limits resume to the active and marked tabs</span
+              >
+            </label>
+            <input type="checkbox" id="pauseoninactive" />
+          </div>
+        </div>
+
+        <div class="option-group">
+          <div class="group-label">Automatic resume</div>
+          <div class="option-row">
+            <label for="disableresume">Disable automatic resume</label>
+            <input type="checkbox" id="disableresume" />
+          </div>
+          <div class="option-row option-sub">
+            <label for="noauto">
+              Limit resume to active and marked tabs
+              <span class="hint"
+                >Only resume the focused tab or background-audio tabs</span
+              >
+            </label>
+            <input type="checkbox" id="noauto" />
+          </div>
+          <div class="option-row option-sub">
+            <label for="resumelimit">
+              Don't resume stale media
+              <span class="hint"
+                >Skip paused media that is 5 or more plays old</span
+              >
+            </label>
+            <input type="checkbox" id="resumelimit" />
+          </div>
+          <div class="option-row option-sub">
+            <label for="multipletabs">
+              Resume multiple tabs
+              <span class="hint"
+                >Legacy behavior: resume all previously paused tabs</span
+              >
+            </label>
+            <input type="checkbox" id="multipletabs" />
+          </div>
+        </div>
       </div>
-      <div class="option-row">
-        <label for="nopermission">
-          No permission mode: discard background tabs to stop audio
-        </label>
-        <input type="checkbox" id="nopermission" />
-      </div>
-      <div class="option-row">
-        <label for="pauseonmic">
-          Pause other media and hold resume while microphone is active
-        </label>
-        <input type="checkbox" id="pauseonmic" />
-      </div>
-      <div class="option-row">
-        <label for="webaudio">
-          Support Web Audio API players (e.g. games and web synths)
-        </label>
-        <input type="checkbox" id="webaudio" />
-      </div>
-      <div id="chromeonly" hidden>
+    </details>
+
+    <details id="detectionsection" class="card collapsible" open>
+      <summary>
+        <span class="summary-title">
+          <h2>Detection &amp; Sources</h2>
+          <span id="detectioncount" class="badge" hidden></span>
+        </span>
+      </summary>
+      <div class="section-body">
         <div class="option-row">
-          <label for="checkidle"
-            >Pause media on device lock (Chrome Only)</label
+          <label for="ignoreother"
+            >Ignore media from tabs without permission</label
           >
-          <input type="checkbox" id="checkidle" />
+          <input type="checkbox" id="ignoreother" />
         </div>
         <div class="option-row">
-          <label for="ask">
-            Ask for permission to run on audible tabs (Chrome Only)
+          <label for="ignoreshort">
+            Ignore short media under 3 seconds
+            <span class="hint"
+              >Skips notification chimes and brief sound effects</span
+            >
           </label>
-          <input type="checkbox" id="ask" />
+          <input type="checkbox" id="ignoreshort" />
+        </div>
+        <div class="option-row">
+          <label for="nopermission">
+            No-permission mode
+            <span class="hint"
+              >Discard background tabs to stop audio without host access</span
+            >
+          </label>
+          <input type="checkbox" id="nopermission" />
+        </div>
+        <div class="option-row">
+          <label for="pauseonmic">
+            Pause media while microphone is active
+            <span class="hint"
+              >Holds automatic resume until microphone capture stops</span
+            >
+          </label>
+          <input type="checkbox" id="pauseonmic" />
+        </div>
+        <div class="option-row">
+          <label for="webaudio">
+            Support Web Audio API players
+            <span class="hint"
+              >Detects audio in web games, synths, and custom players</span
+            >
+          </label>
+          <input type="checkbox" id="webaudio" />
+        </div>
+        <div id="chromeonly" hidden>
+          <div class="option-row">
+            <label for="checkidle">
+              Pause media on device lock
+              <span class="hint">Chrome only</span>
+            </label>
+            <input type="checkbox" id="checkidle" />
+          </div>
+          <div class="option-row">
+            <label for="ask">
+              Prompt for permission on audible tabs
+              <span class="hint"
+                >Shows a host access request on tabs playing audio (Chrome
+                only)</span
+              >
+            </label>
+            <input type="checkbox" id="ask" />
+          </div>
         </div>
       </div>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2>Shortcuts</h2>
-      <p class="subtitle">
-        Note: the "Pause and block all media playback" shortcut (unset by
-        default) blocks all media across tabs until toggled off or the browser
-        closes.
-      </p>
-      <div id="shortcuts"></div>
-    </section>
+    <details id="shortcutssection" class="card collapsible" open>
+      <summary>
+        <span class="summary-title">
+          <h2>Shortcuts</h2>
+          <span id="shortcutscount" class="badge" hidden></span>
+        </span>
+      </summary>
+      <div class="section-body">
+        <div id="shortcuts"></div>
+      </div>
+    </details>
   </body>
 </html>

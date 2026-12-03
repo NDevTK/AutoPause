@@ -19,7 +19,9 @@ function canonicalizePatternHost(host) {
       return null;
     }
     const stripped = stripTrailingDots(url.hostname);
-    if (!stripped) return null;
+    if (!stripped || stripped.startsWith('.') || stripped.includes('..')) {
+      return null;
+    }
     if (stripped !== url.hostname) {
       return new URL(`http://${stripped}`).hostname || null;
     }
@@ -52,10 +54,17 @@ export function normalizeMatchPattern(
   if (pattern === '<all_urls>') {
     return '<all_urls>';
   }
-  if (!pattern.endsWith('/*')) return null;
   const schemeSep = pattern.indexOf('://');
-  if (schemeSep === -1) return null;
-  const scheme = pattern.slice(0, schemeSep);
+  let scheme;
+  let rest;
+  if (schemeSep === -1) {
+    if (!pattern.includes('.') || pattern.startsWith('[')) return null;
+    scheme = 'https';
+    rest = pattern;
+  } else {
+    scheme = pattern.slice(0, schemeSep).toLowerCase();
+    rest = pattern.slice(schemeSep + 3);
+  }
   if (
     scheme !== 'http' &&
     scheme !== 'https' &&
@@ -65,7 +74,11 @@ export function normalizeMatchPattern(
   ) {
     return null;
   }
-  const host = pattern.slice(schemeSep + 3, -2);
+  const host = rest.endsWith('/*')
+    ? rest.slice(0, -2)
+    : rest.endsWith('/')
+      ? rest.slice(0, -1)
+      : rest;
   if (host.includes('/')) return null;
 
   if (scheme === 'file') {
@@ -79,10 +92,10 @@ export function normalizeMatchPattern(
     const closeIdx = host.indexOf(']');
     if (closeIdx === -1) return null;
     rawHost = host.slice(0, closeIdx + 1);
-    const rest = host.slice(closeIdx + 1);
-    if (rest !== '') {
-      if (!rest.startsWith(':')) return null;
-      port = rest.slice(1);
+    const afterBracket = host.slice(closeIdx + 1);
+    if (afterBracket !== '') {
+      if (!afterBracket.startsWith(':')) return null;
+      port = afterBracket.slice(1);
     }
   } else {
     const colonIdx = host.indexOf(':');
@@ -113,4 +126,66 @@ export function normalizeMatchPattern(
   if (rawHost.includes('*')) return null;
   const canonHost = canonicalizePatternHost(rawHost);
   return canonHost !== null ? `${scheme}://${canonHost}${portSuffix}/*` : null;
+}
+
+function stripPortFromAuthority(authority) {
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    return closeIdx === -1 ? authority : authority.slice(0, closeIdx + 1);
+  }
+  const colonIdx = authority.indexOf(':');
+  return colonIdx === -1 ? authority : authority.slice(0, colonIdx);
+}
+
+export function suggestOriginPattern(
+  pattern,
+  validatePort = isValidPatternPort
+) {
+  if (
+    typeof pattern !== 'string' ||
+    pattern.length === 0 ||
+    pattern.length > 4096
+  ) {
+    return null;
+  }
+  const schemeSep = pattern.indexOf('://');
+  let scheme;
+  let afterScheme;
+  if (schemeSep === -1) {
+    if (!pattern.includes('.') || pattern.startsWith('[')) return null;
+    scheme = 'https';
+    afterScheme = pattern;
+  } else {
+    scheme = pattern.slice(0, schemeSep).toLowerCase();
+    afterScheme = pattern.slice(schemeSep + 3);
+  }
+  if (scheme === 'file') {
+    return normalizeMatchPattern('file:///*', validatePort);
+  }
+  const endIdx = afterScheme.search(/[/?#]/);
+  const authority = endIdx === -1 ? afterScheme : afterScheme.slice(0, endIdx);
+  if (!authority) return null;
+  const direct = normalizeMatchPattern(
+    `${scheme}://${authority}`,
+    validatePort
+  );
+  if (direct !== null) return direct;
+  const hostOnly = stripPortFromAuthority(authority);
+  if (hostOnly !== authority) {
+    return normalizeMatchPattern(`${scheme}://${hostOnly}`, validatePort);
+  }
+  return null;
+}
+
+export function formatMatchPattern(pattern) {
+  if (pattern === '<all_urls>') return 'All sites';
+  if (pattern === 'file:///*') return 'file:///';
+  if (typeof pattern !== 'string') return '';
+  if (pattern.startsWith('https://') && pattern.endsWith('/*')) {
+    const host = pattern.slice(8, -2);
+    if (host !== '*' && !host.startsWith('*:')) {
+      return host;
+    }
+  }
+  return pattern.endsWith('/*') ? pattern.slice(0, -2) : pattern;
 }

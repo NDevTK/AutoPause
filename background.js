@@ -84,11 +84,7 @@ async function restore() {
   if (typeof result2.options === 'object' && result2.options !== null)
     options = result2.options;
   if (Array.isArray(result2.exclude)) exclude = result2.exclude;
-  if (state.activeTab !== null && state.ignoredTabs.has(state.activeTab)) {
-    state.activeTab = null;
-  }
   resolveInitialization();
-  updateBadge();
 }
 
 restore();

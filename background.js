@@ -120,6 +120,13 @@ chrome.storage.onChanged.addListener(async (result, areaName) => {
       save();
     }
     if (
+      !hasProperty(prevOptions, 'ignoreother') &&
+      hasProperty(options, 'ignoreother') &&
+      state.otherTabs.has(state.mediaPlaying)
+    ) {
+      onPause(state.mediaPlaying);
+    }
+    if (
       micChanged &&
       !hasProperty(options, 'pauseonmic') &&
       state.micTabs.size > 0
@@ -184,7 +191,7 @@ function releaseTab(tabId) {
   }
 }
 
-async function reattachTab(tab, sendNew = true) {
+async function reattachTab(tab, newFrames = true) {
   const tabId = tab.id;
   if (
     !tabId ||
@@ -193,18 +200,32 @@ async function reattachTab(tab, sendNew = true) {
   )
     return;
   const pipId = getPiPTabId(tabId);
-  const pipTab =
-    pipId !== null ? await chrome.tabs.get(pipId).catch(() => null) : null;
+  const [pipTab, lastFocused] = await Promise.all([
+    pipId !== null ? chrome.tabs.get(pipId).catch(() => null) : null,
+    tab.active && state.autoPauseWindow === null && state.activeTab === null
+      ? chrome.windows.getLastFocused().catch(() => null)
+      : null
+  ]);
   if (
     state.ignoredTabs.has(tabId) ||
     (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
   )
     return;
-  if (tab.active && state.autoPauseWindow === tab.windowId) {
+  if (
+    tab.active &&
+    (state.autoPauseWindow === tab.windowId ||
+      (state.activeTab === null && lastFocused?.id === tab.windowId))
+  ) {
     state.activeTab = tabId;
   }
   if (pipTab?.audible) state.audiblePiP.add(tabId);
-  if (sendNew) {
+  if (Array.isArray(newFrames)) {
+    await Promise.all(
+      newFrames.map((frameId) =>
+        chrome.tabs.sendMessage(tabId, {type: 'new'}, {frameId}).catch(() => {})
+      )
+    );
+  } else if (newFrames) {
     await send(tabId, 'new');
   }
   if ((tab.audible || pipTab?.audible) && !state.media.has(tabId)) {
@@ -224,11 +245,6 @@ async function disableTab(tab) {
     setTabMuted(tab.id, false);
   }
   send(tab.id, 'disable');
-  const wasControlled =
-    state.media.has(tab.id) ||
-    state.micTabs.has(tab.id) ||
-    hadMutedMedia ||
-    state.mutedTabs.has(tab.id);
   state.micTabs.delete(tab.id);
   clearTabMediaState(tab.id);
   const inTrackedWindow =
@@ -244,8 +260,6 @@ async function disableTab(tab) {
     state.otherTabs.add(tab.id);
     if (hasProperty(options, 'ignoreother')) {
       onPause(tab.id);
-    } else if (wasControlled && state.mediaPlaying !== tab.id) {
-      onPlay(tab);
     }
   } else {
     state.otherTabs.delete(tab.id);
@@ -1613,6 +1627,22 @@ async function syncExtensionScripts({
     queryMatchingTabs(exclude.concat(unsupportedScripts)),
     queryMatchingTabs(unsupportedWindowScripts)
   ]);
+  if (state.activeTab === null) {
+    const lastFocused =
+      state.autoPauseWindow === null
+        ? await chrome.windows.getLastFocused().catch(() => null)
+        : null;
+    const targetWindowId = state.autoPauseWindow ?? lastFocused?.id;
+    const active = tabs.find(
+      (t) =>
+        t.active &&
+        t.id &&
+        t.windowId === targetWindowId &&
+        !state.pipOpeners.has(t.id) &&
+        !state.ignoredTabs.has(t.id)
+    );
+    if (active) state.activeTab = active.id;
+  }
   const excludedIds = new Set(excludedTabs.map((t) => t.id));
   const unsupportedWindowIds = new Set(unsupportedWindowTabs.map((t) => t.id));
   const canInjectAllFrames =
@@ -1627,18 +1657,11 @@ async function syncExtensionScripts({
       )
         return;
       try {
-        await chrome.tabs.sendMessage(tab.id, {type: 'hi ya!'});
+        await chrome.tabs.sendMessage(tab.id, {type: 'hi ya!'}, {frameId: 0});
         if (canInjectAllFrames) {
           const newFrameIds = await injectTabScripts(tab, unsupportedWindowIds);
           if (newFrameIds.length > 0) {
-            await Promise.all(
-              newFrameIds.map((frameId) =>
-                chrome.tabs
-                  .sendMessage(tab.id, {type: 'new'}, {frameId})
-                  .catch(() => {})
-              )
-            );
-            await reattachTab(tab, false);
+            await reattachTab(tab, newFrameIds);
             return;
           }
         }
@@ -1665,11 +1688,12 @@ async function syncExtensionScripts({
           send(tab.id, 'audible', true);
         }
       } catch {
-        await injectTabScripts(tab, unsupportedWindowIds);
-        await reattachTab(tab);
+        const newFrameIds = await injectTabScripts(tab, unsupportedWindowIds);
+        await reattachTab(tab, newFrameIds);
       }
     })
   );
+  save();
 }
 
 function updateExtensionScripts(syncOptions) {

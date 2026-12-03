@@ -38,7 +38,7 @@ export function isValidPatternPort(scheme, port) {
   );
 }
 
-export function isValidMatchPattern(
+export function normalizeMatchPattern(
   pattern,
   validatePort = isValidPatternPort
 ) {
@@ -47,14 +47,14 @@ export function isValidMatchPattern(
     pattern.length === 0 ||
     pattern.length > 2064
   ) {
-    return false;
+    return null;
   }
   if (pattern === '<all_urls>') {
-    return true;
+    return '<all_urls>';
   }
-  if (!pattern.endsWith('/*')) return false;
+  if (!pattern.endsWith('/*')) return null;
   const schemeSep = pattern.indexOf('://');
-  if (schemeSep === -1) return false;
+  if (schemeSep === -1) return null;
   const scheme = pattern.slice(0, schemeSep);
   if (
     scheme !== 'http' &&
@@ -63,25 +63,25 @@ export function isValidMatchPattern(
     scheme !== 'ftp' &&
     scheme !== '*'
   ) {
-    return false;
+    return null;
   }
   const host = pattern.slice(schemeSep + 3, -2);
-  if (host.includes('/')) return false;
+  if (host.includes('/')) return null;
 
   if (scheme === 'file') {
-    return host === '' || host === '*';
+    return host === '' || host === '*' ? 'file:///*' : null;
   }
 
-  if (host === '') return false;
+  if (host === '') return null;
   let rawHost;
   let port = null;
   if (host.startsWith('[')) {
     const closeIdx = host.indexOf(']');
-    if (closeIdx === -1) return false;
+    if (closeIdx === -1) return null;
     rawHost = host.slice(0, closeIdx + 1);
     const rest = host.slice(closeIdx + 1);
     if (rest !== '') {
-      if (!rest.startsWith(':')) return false;
+      if (!rest.startsWith(':')) return null;
       port = rest.slice(1);
     }
   } else {
@@ -95,17 +95,22 @@ export function isValidMatchPattern(
   }
 
   if (port !== null && !validatePort(scheme, port)) {
-    return false;
+    return null;
   }
+  const portSuffix = port !== null && port !== '*' ? `:${port}` : '';
 
   if (rawHost === '*') {
-    return true;
+    return `${scheme}://*${portSuffix}/*`;
   }
   if (rawHost.startsWith('*.')) {
     const sub = rawHost.slice(2);
-    if (sub.startsWith('[') || sub.includes('*')) return false;
-    return canonicalizePatternHost(sub) !== null;
+    if (sub.startsWith('[') || sub.includes('*')) return null;
+    const canonSub = canonicalizePatternHost(sub);
+    return canonSub !== null
+      ? `${scheme}://*.${canonSub}${portSuffix}/*`
+      : null;
   }
-  if (rawHost.includes('*')) return false;
-  return canonicalizePatternHost(rawHost) !== null;
+  if (rawHost.includes('*')) return null;
+  const canonHost = canonicalizePatternHost(rawHost);
+  return canonHost !== null ? `${scheme}://${canonHost}${portSuffix}/*` : null;
 }

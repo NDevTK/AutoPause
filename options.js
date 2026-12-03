@@ -1,5 +1,5 @@
 /* global chrome */
-import {isValidMatchPattern} from './match-pattern.js';
+import {normalizeMatchPattern} from './match-pattern.js';
 import {getSiteExclude, isValidPatternPort} from './options-browser.js';
 var permissions = [];
 var options = {};
@@ -259,7 +259,9 @@ chrome.storage.onChanged.addListener((result, areaName) => {
       } catch {}
       if (url) {
         const siteExcludeInfo = getSiteExclude(url);
-        currentSitePattern = siteExcludeInfo.pattern;
+        currentSitePattern =
+          normalizeSitePattern(siteExcludeInfo.pattern) ??
+          siteExcludeInfo.pattern;
         const siteExcludeRow = document.getElementById('siteexcluderow');
         const siteExcludeLabel = document.getElementById('siteexcludelabel');
         const siteExclude = document.getElementById('siteexclude');
@@ -344,19 +346,33 @@ function getPermissions() {
 
 getPermissions();
 
-function isValidSitePattern(domain) {
-  return isValidMatchPattern(domain, isValidPatternPort);
+function normalizeSitePattern(domain) {
+  return normalizeMatchPattern(domain, isValidPatternPort);
 }
 
 function permissionUpdate() {
   const rawDomains = userinput.value.trim().split(/\s+/).filter(Boolean);
   const rawExclude = exclude.value.trim().split(/\s+/).filter(Boolean);
-  const invalidDomains = [
-    ...new Set(rawDomains.filter((pattern) => !isValidSitePattern(pattern)))
-  ];
-  const invalidExclude = [
-    ...new Set(rawExclude.filter((pattern) => !isValidSitePattern(pattern)))
-  ];
+  const invalidDomains = [];
+  const domains = [];
+  for (const pattern of rawDomains) {
+    const normalized = normalizeSitePattern(pattern);
+    if (normalized === null) {
+      if (!invalidDomains.includes(pattern)) invalidDomains.push(pattern);
+    } else if (!domains.includes(normalized)) {
+      domains.push(normalized);
+    }
+  }
+  const invalidExclude = [];
+  const newExclude = [];
+  for (const pattern of rawExclude) {
+    const normalized = normalizeSitePattern(pattern);
+    if (normalized === null) {
+      if (!invalidExclude.includes(pattern)) invalidExclude.push(pattern);
+    } else if (!newExclude.includes(normalized)) {
+      newExclude.push(normalized);
+    }
+  }
 
   const domainError =
     invalidDomains.length > 0
@@ -383,13 +399,11 @@ function permissionUpdate() {
 
   clearPermissionError();
 
-  const domains = [...new Set(rawDomains)];
   const add = domains.filter((domain) => !permissions.includes(domain));
   const remove = permissions.filter(
     (permission) => !domains.includes(permission)
   );
 
-  const newExclude = [...new Set(rawExclude)];
   const excludeChanged =
     newExclude.length !== excludeList.length ||
     newExclude.some((pattern, index) => pattern !== excludeList[index]);

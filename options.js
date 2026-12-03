@@ -49,9 +49,43 @@ function clearPermissionError() {
   }
 }
 
-// User presses enter in site inputs
+function setSiteInputValue(input, patterns) {
+  input.value = patterns.join(' ');
+  input.setCustomValidity('');
+  clearPermissionError();
+}
+
+const common = new Map([
+  ['youtube', 'https://www.youtube.com/*'],
+  ['soundcloud', 'https://soundcloud.com/*'],
+  ['twitch', 'https://www.twitch.tv/*'],
+  ['pandora', 'https://*.pandora.com/*'],
+  ['wrif', 'https://wrif.com/*'],
+  ['ustvgo', 'https://ustvgo.tv/*'],
+  ['picarto', 'https://picarto.tv/*'],
+  ['meet', 'https://meet.google.com/*'],
+  ['discord', 'https://discord.com/*'],
+  ['zoom', 'https://*.zoom.us/*'],
+  ['teams', 'https://teams.live.com/*'],
+  ['messenger', 'https://www.messenger.com/*'],
+  ['whatsapp', 'https://web.whatsapp.com/*'],
+  ['twitter', 'https://x.com/*'],
+  ['facebook', 'https://www.facebook.com/*']
+]);
+
+// User edits or presses enter in site inputs
 for (const input of [userinput, exclude]) {
   input.addEventListener('input', () => {
+    const result = input.value.split(' ');
+    let changed = false;
+    for (const [index, value] of result.entries()) {
+      const key = value.toLowerCase();
+      if (common.has(key)) {
+        result[index] = common.get(key);
+        changed = true;
+      }
+    }
+    if (changed) input.value = result.join(' ');
     input.setCustomValidity('');
     clearPermissionError();
   });
@@ -111,7 +145,7 @@ chrome.storage.sync.get(['options', 'exclude'], (result) => {
   }
   if (Array.isArray(result.exclude)) {
     excludeList = result.exclude;
-    exclude.value = excludeList.join(' ');
+    setSiteInputValue(exclude, excludeList);
     syncSiteExcludeCheckbox();
   }
 });
@@ -154,7 +188,7 @@ chrome.storage.onChanged.addListener((result, areaName) => {
     Array.isArray(result.exclude.newValue)
   ) {
     excludeList = result.exclude.newValue;
-    exclude.value = excludeList.join(' ');
+    setSiteInputValue(exclude, excludeList);
     syncSiteExcludeCheckbox();
   }
 });
@@ -239,7 +273,7 @@ chrome.storage.onChanged.addListener((result, areaName) => {
           } else {
             excludeList = excludeList.filter((p) => p !== currentSitePattern);
           }
-          exclude.value = excludeList.join(' ');
+          setSiteInputValue(exclude, excludeList);
           chrome.storage.sync.set({exclude: excludeList});
         };
       }
@@ -304,78 +338,30 @@ function toggleOption(o) {
 function getPermissions() {
   chrome.permissions.getAll((resp) => {
     permissions = resp.origins;
-    userinput.value = permissions.join(' ');
+    setSiteInputValue(userinput, permissions);
   });
 }
 
 getPermissions();
 
-const common = new Map([
-  ['youtube', 'https://www.youtube.com/*'],
-  ['soundcloud', 'https://soundcloud.com/*'],
-  ['twitch', 'https://www.twitch.tv/*'],
-  ['pandora', 'https://*.pandora.com/*'],
-  ['wrif', 'https://wrif.com/*'],
-  ['ustvgo', 'https://ustvgo.tv/*'],
-  ['picarto', 'https://picarto.tv/*'],
-  ['meet', 'https://meet.google.com/*'],
-  ['discord', 'https://discord.com/*'],
-  ['zoom', 'https://*.zoom.us/*'],
-  ['teams', 'https://teams.live.com/*'],
-  ['messenger', 'https://www.messenger.com/*'],
-  ['whatsapp', 'https://web.whatsapp.com/*'],
-  ['twitter', 'https://x.com/*'],
-  ['facebook', 'https://www.facebook.com/*']
-]);
-
-function autoComplete(e) {
-  e.oninput = () => {
-    let result = e.value.split(' ');
-    for (let [index, value] of result.entries()) {
-      const key = value.toLowerCase();
-      if (common.has(key)) {
-        result[index] = common.get(key);
-      }
-    }
-    e.value = result.join(' ');
-  };
-}
-
-autoComplete(userinput);
-autoComplete(exclude);
-
-function isValidAllowedPattern(domain) {
-  const parsed = parseMatchPattern(domain, isValidPatternPort);
-  return parsed !== null && (parsed.allUrls || parsed.path === '/*');
-}
-
-function isValidExcludePattern(domain) {
+function isValidMatchPattern(domain) {
   return parseMatchPattern(domain, isValidPatternPort) !== null;
 }
 
-function formatAllowedError(invalidDomains) {
-  const pathOnly = invalidDomains.every(isValidExcludePattern);
-  return pathOnly
-    ? `Allowed sites must use /* path: ${invalidDomains.join(', ')}`
-    : `Invalid match pattern: ${invalidDomains.join(', ')}`;
-}
-
 function permissionUpdate() {
-  const rawDomains = userinput.value.trim()
-    ? userinput.value.trim().split(/\s+/)
-    : [];
-  const rawExclude = exclude.value.trim()
-    ? exclude.value.trim().split(/\s+/)
-    : [];
+  const rawDomains = userinput.value.trim().split(/\s+/).filter(Boolean);
+  const rawExclude = exclude.value.trim().split(/\s+/).filter(Boolean);
   const invalidDomains = [
-    ...new Set(rawDomains.filter((pattern) => !isValidAllowedPattern(pattern)))
+    ...new Set(rawDomains.filter((pattern) => !isValidMatchPattern(pattern)))
   ];
   const invalidExclude = [
-    ...new Set(rawExclude.filter((pattern) => !isValidExcludePattern(pattern)))
+    ...new Set(rawExclude.filter((pattern) => !isValidMatchPattern(pattern)))
   ];
 
   const domainError =
-    invalidDomains.length > 0 ? formatAllowedError(invalidDomains) : '';
+    invalidDomains.length > 0
+      ? `Invalid match pattern: ${invalidDomains.join(', ')}`
+      : '';
   const excludeError =
     invalidExclude.length > 0
       ? `Invalid match pattern: ${invalidExclude.join(', ')}`
@@ -406,7 +392,7 @@ function permissionUpdate() {
   const newExclude = [...new Set(rawExclude)];
   excludeList = newExclude;
   chrome.storage.sync.set({exclude: newExclude});
-  exclude.value = newExclude.join(' ');
+  setSiteInputValue(exclude, newExclude);
   syncSiteExcludeCheckbox();
 
   // Security: Maybe discourage the usage of <all_urls>
@@ -433,6 +419,6 @@ function permissionUpdate() {
     );
   }
   if (add.length === 0 && remove.length === 0) {
-    userinput.value = permissions.join(' ');
+    setSiteInputValue(userinput, permissions);
   }
 }

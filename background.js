@@ -1,5 +1,8 @@
 /* global chrome */
-import {matchesUrlPattern} from './match-pattern.js';
+import {
+  compileMatchPatterns,
+  matchesCompiledPatterns
+} from './match-pattern.js';
 var state = {};
 
 const resumelimit = 5;
@@ -57,10 +60,15 @@ async function save() {
 }
 
 var exclude = [];
+var compiledExclude = [];
 
 // https://github.com/NDevTK/AutoPause/issues/31
 const unsupportedWindowScripts = ['https://*.netflix.com/*'];
 const unsupportedScripts = [];
+const compiledUnsupportedWindowScripts = compileMatchPatterns(
+  unsupportedWindowScripts
+);
+const compiledUnsupportedScripts = compileMatchPatterns(unsupportedScripts);
 
 function updateBadge() {
   chrome.action.setBadgeText({text: state.manualPaused ? 'OFF' : ''});
@@ -83,7 +91,10 @@ async function restore() {
   }
   if (typeof result2.options === 'object' && result2.options !== null)
     options = result2.options;
-  if (Array.isArray(result2.exclude)) exclude = result2.exclude;
+  if (Array.isArray(result2.exclude)) {
+    exclude = result2.exclude;
+    compiledExclude = compileMatchPatterns(exclude);
+  }
   resolveInitialization();
 }
 
@@ -146,8 +157,10 @@ chrome.storage.onChanged.addListener(async (result, areaName) => {
     Array.isArray(result.exclude.newValue)
   ) {
     const prevExclude = exclude;
+    const prevCompiledExclude = compiledExclude;
     exclude = result.exclude.newValue;
-    handleExcludeChange(prevExclude);
+    compiledExclude = compileMatchPatterns(exclude);
+    handleExcludeChange(prevExclude, prevCompiledExclude);
   }
 });
 
@@ -217,7 +230,7 @@ async function reattachTab(tab) {
   }
 }
 
-async function handleExcludeChange(prevExclude) {
+async function handleExcludeChange(prevExclude, prevCompiledExclude) {
   await initializationCompletePromise;
   if (prevExclude.some((p) => !exclude.includes(p))) {
     await updateExtensionScripts();
@@ -228,7 +241,7 @@ async function handleExcludeChange(prevExclude) {
   for (const tab of tabs) {
     if (!tab.id || !tab.url || state.pipOpeners.has(tab.id)) continue;
     const nowExcluded = isUrlExcluded(tab.url);
-    const wasExcluded = isUrlExcluded(tab.url, [], prevExclude);
+    const wasExcluded = isUrlExcluded(tab.url, null, prevCompiledExclude);
     if (nowExcluded) {
       releaseTab(tab.id);
       state.micTabs.delete(tab.id);
@@ -580,7 +593,11 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
   )
     return;
   if (state.ignoredTabs.has(senderTab.id)) return;
-  if (isUrlExcluded(senderTab.url) || isUrlExcluded(sender.url)) return;
+  if (
+    isUrlExcluded(senderTab.url) ||
+    (sender.url !== senderTab.url && isUrlExcluded(sender.url))
+  )
+    return;
   state.otherTabs.delete(senderTab.id);
   switch (message.type) {
     case 'hidden':
@@ -1447,18 +1464,8 @@ function toggleOption(o) {
   });
 }
 
-function isUrlExcluded(url, extra = [], list = exclude) {
-  if (typeof url !== 'string' || url.length === 0) return false;
-  if (list.length === 0 && extra.length === 0) return false;
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return false;
-  }
-  return list
-    .concat(extra)
-    .some((pattern) => matchesUrlPattern(pattern, parsed));
+function isUrlExcluded(url, extraCompiled = null, compiled = compiledExclude) {
+  return matchesCompiledPatterns(url, compiled, extraCompiled);
 }
 
 let scriptUpdateQueue = Promise.resolve();
@@ -1540,7 +1547,7 @@ function updateContentScripts() {
 }
 
 async function injectOptionalScripts(tab) {
-  if (isUrlExcluded(tab.url, unsupportedWindowScripts)) return;
+  if (isUrlExcluded(tab.url, compiledUnsupportedWindowScripts)) return;
   const files = [];
   if (hasProperty(options, 'pauseonmic')) {
     files.push('MicrophoneScript.js');
@@ -1568,7 +1575,7 @@ async function updateExtensionScripts() {
     if (!tab.url || !tab.id || tab.url.startsWith(location.origin)) return;
     chrome.tabs.sendMessage(tab.id, {type: 'hi ya!'}).then(
       async () => {
-        if (isUrlExcluded(tab.url, unsupportedScripts)) return;
+        if (isUrlExcluded(tab.url, compiledUnsupportedScripts)) return;
         await injectOptionalScripts(tab);
         if (hasProperty(options, 'pauseonmic') && !state.micTabs.has(tab.id)) {
           send(tab.id, 'syncMic');
@@ -1582,7 +1589,7 @@ async function updateExtensionScripts() {
         }
       },
       async () => {
-        if (isUrlExcluded(tab.url, unsupportedScripts)) return;
+        if (isUrlExcluded(tab.url, compiledUnsupportedScripts)) return;
         await chrome.scripting
           .executeScript({
             target: {
@@ -1593,7 +1600,7 @@ async function updateExtensionScripts() {
             injectImmediately: true
           })
           .catch(() => {});
-        if (isUrlExcluded(tab.url, unsupportedWindowScripts)) return;
+        if (isUrlExcluded(tab.url, compiledUnsupportedWindowScripts)) return;
         await chrome.scripting
           .executeScript({
             target: {

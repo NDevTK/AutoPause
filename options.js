@@ -332,23 +332,66 @@ function autoComplete(e) {
 autoComplete(userinput);
 autoComplete(exclude);
 
+function canonicalizeHost(host) {
+  if (!host) return null;
+  try {
+    const url = new URL(`http://${host}`);
+    if (
+      url.username !== '' ||
+      url.password !== '' ||
+      url.port !== '' ||
+      url.pathname !== '/' ||
+      url.search !== '' ||
+      url.hash !== ''
+    ) {
+      return null;
+    }
+    return url.hostname.replace(/\.+$/, '') || null;
+  } catch {
+    return null;
+  }
+}
+
 function isValidMatchPattern(domain) {
-  return domain === '<all_urls>' || matchPatternRegex.test(domain);
+  if (domain === '<all_urls>') return true;
+  if (!matchPatternRegex.test(domain)) return false;
+  const match = /^(https?|file|ftp|\*):\/\/([^/]*)\//.exec(domain);
+  if (!match) return false;
+  const host = match[2];
+  if (host === '' || host === '*') return true;
+  const portMatch = /^(\[[0-9a-fA-F:]+\]|[^:]+):(\*|\d+)$/.exec(host);
+  const rawHost = portMatch ? portMatch[1] : host;
+  if (rawHost === '*') return true;
+  const bareHost = rawHost.startsWith('*.') ? rawHost.slice(2) : rawHost;
+  return canonicalizeHost(bareHost) !== null;
 }
 
 function permissionUpdate() {
-  const domains = [
-    ...new Set(userinput.value.trim().split(/\s+/).filter(isValidMatchPattern))
+  const rawDomains = userinput.value.trim()
+    ? userinput.value.trim().split(/\s+/)
+    : [];
+  const rawExclude = exclude.value.trim()
+    ? exclude.value.trim().split(/\s+/)
+    : [];
+  const invalid = [
+    ...new Set(
+      [...rawDomains, ...rawExclude].filter(
+        (pattern) => !isValidMatchPattern(pattern)
+      )
+    )
   ];
+  if (invalid.length > 0) {
+    alert(`Invalid match pattern: ${invalid.join(', ')}`);
+    return;
+  }
 
+  const domains = [...new Set(rawDomains)];
   const add = domains.filter((domain) => !permissions.includes(domain));
   const remove = permissions.filter(
     (permission) => !domains.includes(permission)
   );
 
-  const newExclude = [
-    ...new Set(exclude.value.trim().split(/\s+/).filter(isValidMatchPattern))
-  ];
+  const newExclude = [...new Set(rawExclude)];
   excludeList = newExclude;
   chrome.storage.sync.set({exclude: newExclude});
   exclude.value = newExclude.join(' ');
@@ -361,6 +404,7 @@ function permissionUpdate() {
         origins: add
       },
       () => {
+        void chrome.runtime.lastError;
         getPermissions();
       }
     );
@@ -371,6 +415,7 @@ function permissionUpdate() {
         origins: remove
       },
       () => {
+        void chrome.runtime.lastError;
         getPermissions();
       }
     );

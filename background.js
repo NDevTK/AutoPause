@@ -85,18 +85,22 @@ async function restore() {
   if (typeof result2.options === 'object' && result2.options !== null)
     options = result2.options;
   if (Array.isArray(result2.exclude)) exclude = result2.exclude;
+  if (state.activeTab !== null && state.ignoredTabs.has(state.activeTab)) {
+    state.activeTab = null;
+  }
   if (state.activeTab === null) {
     const [activeTab] = await chrome.tabs
-      .query({active: true, lastFocusedWindow: true})
+      .query(
+        state.autoPauseWindow !== null
+          ? {active: true, windowId: state.autoPauseWindow}
+          : {active: true, lastFocusedWindow: true}
+      )
       .catch(() => []);
-    if (
-      activeTab &&
-      typeof activeTab.id === 'number' &&
-      activeTab.id >= 0 &&
-      (state.autoPauseWindow === null ||
-        state.autoPauseWindow === activeTab.windowId)
-    ) {
-      state.activeTab = state.pipOpeners.get(activeTab.id) ?? activeTab.id;
+    if (activeTab && typeof activeTab.id === 'number' && activeTab.id >= 0) {
+      const resolvedId = state.pipOpeners.get(activeTab.id) ?? activeTab.id;
+      if (!state.ignoredTabs.has(resolvedId)) {
+        state.activeTab = resolvedId;
+      }
     }
   }
   resolveInitialization();
@@ -311,8 +315,43 @@ function setIgnoredTab(tabId, enabled = !state.ignoredTabs.has(tabId)) {
       .get(tabId)
       .catch(() => null)
       .then(async (tab) => {
-        if (!tab) return;
+        if (
+          !tab ||
+          state.ignoredTabs.has(tabId) ||
+          (state.autoPauseWindow !== null &&
+            state.autoPauseWindow !== tab.windowId)
+        )
+          return;
+        const pipId = getPiPTabId(tabId);
+        const [pipTab, lastFocused] = await Promise.all([
+          pipId !== null ? chrome.tabs.get(pipId).catch(() => null) : null,
+          tab.active || pipId !== null
+            ? chrome.windows.getLastFocused().catch(() => null)
+            : null
+        ]);
+        if (
+          state.ignoredTabs.has(tabId) ||
+          (state.autoPauseWindow !== null &&
+            state.autoPauseWindow !== tab.windowId)
+        )
+          return;
+        const isActiveInTrackedWindow =
+          (tab.active &&
+            (state.autoPauseWindow === tab.windowId ||
+              lastFocused?.id === tab.windowId)) ||
+          Boolean(pipTab && lastFocused?.id === pipTab.windowId);
+        if (isActiveInTrackedWindow) {
+          state.activeTab = tabId;
+        }
         await reattachTab(tab);
+        if (
+          isActiveInTrackedWindow &&
+          !state.ignoredTabs.has(tabId) &&
+          !hasProperty(options, 'ignoretabchange') &&
+          hasProperty(options, 'pauseoninactive')
+        ) {
+          pauseOther(tabId, true, true);
+        }
         save();
       });
   } else {
@@ -320,6 +359,7 @@ function setIgnoredTab(tabId, enabled = !state.ignoredTabs.has(tabId)) {
     state.ignoredTabs.add(tabId);
     state.micTabs.delete(tabId);
     state.audiblePiP.delete(tabId);
+    if (state.activeTab === tabId) state.activeTab = null;
     remove(tabId);
   }
 }
@@ -356,7 +396,7 @@ async function setAutoPauseWindowId(
         if (state.activeTab === tab.id) state.activeTab = null;
         remove(tab.id);
       } else {
-        if (tab.active) {
+        if (tab.active && !state.ignoredTabs.has(tab.id)) {
           windowActiveTabId = tab.id;
         }
         if (prevWindowId !== null && tab.windowId !== prevWindowId) {
@@ -375,7 +415,10 @@ async function setAutoPauseWindowId(
       .catch(() => []);
     if (seq !== windowLimitSeq) return;
     if (activeTab && typeof activeTab.id === 'number' && activeTab.id >= 0) {
-      state.activeTab = state.pipOpeners.get(activeTab.id) ?? activeTab.id;
+      const resolvedId = state.pipOpeners.get(activeTab.id) ?? activeTab.id;
+      if (!state.ignoredTabs.has(resolvedId)) {
+        state.activeTab = resolvedId;
+      }
     }
   }
   for (const tab of toReattach) {
@@ -749,6 +792,18 @@ let tabChangeApplied = 0;
 
 async function tabChange(tab) {
   const mappedOpenerId = state.pipOpeners.get(tab.id);
+  const targetId = mappedOpenerId ?? tab.id;
+  if (state.ignoredTabs.has(targetId)) {
+    if (
+      focusTimer !== null &&
+      (state.autoPauseWindow === null || state.autoPauseWindow === tab.windowId)
+    ) {
+      clearTimeout(focusTimer);
+      focusTimer = null;
+    }
+    return;
+  }
+
   if (
     mappedOpenerId === undefined &&
     state.autoPauseWindow !== null &&
@@ -767,8 +822,8 @@ async function tabChange(tab) {
       return;
     }
     if (
-      state.autoPauseWindow !== null &&
-      state.autoPauseWindow !== tab.windowId
+      state.ignoredTabs.has(tab.id) ||
+      (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
     )
       return;
   } else if (
@@ -791,7 +846,6 @@ async function tabChange(tab) {
   state.activeTab = tab.id;
   save();
 
-  if (state.ignoredTabs.has(tab.id)) return;
   if (hasProperty(options, 'ignoretabchange')) return;
 
   if (hasProperty(options, 'pauseoninactive')) {
@@ -915,12 +969,13 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
 // Handle keyboard shortcuts.
 async function runCommand(command, tab) {
   await initializationCompletePromise;
-  const fallbackTabId =
-    typeof tab?.id === 'number' &&
-    tab.id >= 0 &&
-    (state.autoPauseWindow === null || state.autoPauseWindow === tab.windowId)
-      ? (state.pipOpeners.get(tab.id) ?? tab.id)
-      : null;
+  let commandTab = typeof tab?.id === 'number' && tab.id >= 0 ? tab : null;
+  if (commandTab !== null) {
+    const openerId = state.pipOpeners.get(commandTab.id);
+    if (openerId !== undefined) {
+      commandTab = await chrome.tabs.get(openerId).catch(() => null);
+    }
+  }
   // Security: Websites might trick the user into running commands.
   switch (command) {
     case 'gotoaudible':
@@ -972,15 +1027,29 @@ async function runCommand(command, tab) {
       toggleOption('pauseoninactive');
       break;
     case 'backgroundaudio': {
-      const targetId = state.activeTab ?? fallbackTabId;
-      if (targetId === null) break;
-      setBackgroundAudioTab(targetId);
+      if (commandTab !== null) {
+        if (
+          state.autoPauseWindow !== null &&
+          state.autoPauseWindow !== commandTab.windowId
+        )
+          break;
+        setBackgroundAudioTab(commandTab.id);
+      } else if (state.activeTab !== null) {
+        setBackgroundAudioTab(state.activeTab);
+      }
       break;
     }
     case 'ignoretab': {
-      const targetId = state.activeTab ?? fallbackTabId;
-      if (targetId === null) break;
-      setIgnoredTab(targetId);
+      if (commandTab !== null) {
+        if (
+          state.autoPauseWindow !== null &&
+          state.autoPauseWindow !== commandTab.windowId
+        )
+          break;
+        setIgnoredTab(commandTab.id);
+      } else if (state.activeTab !== null) {
+        setIgnoredTab(state.activeTab);
+      }
       break;
     }
     case 'previoustab':
@@ -989,10 +1058,14 @@ async function runCommand(command, tab) {
       switchMedia(true);
       break;
     case 'autopausewindow':
-      chrome.windows.getCurrent((w) => {
-        setAutoPauseWindowId(w.id);
-        save();
-      });
+      if (commandTab !== null && typeof commandTab.windowId === 'number') {
+        await setAutoPauseWindowId(commandTab.windowId);
+      } else {
+        chrome.windows.getCurrent((w) => {
+          setAutoPauseWindowId(w.id);
+          save();
+        });
+      }
       break;
   }
   save();
@@ -1440,6 +1513,26 @@ function matchGlob(text, pattern) {
   return pi === pattern.length;
 }
 
+function canonicalizeHost(host) {
+  if (!host) return null;
+  try {
+    const url = new URL(`http://${host}`);
+    if (
+      url.username !== '' ||
+      url.password !== '' ||
+      url.port !== '' ||
+      url.pathname !== '/' ||
+      url.search !== '' ||
+      url.hash !== ''
+    ) {
+      return null;
+    }
+    return url.hostname.replace(/\.+$/, '') || null;
+  } catch {
+    return null;
+  }
+}
+
 function matchesPattern(pattern, parsed) {
   const urlScheme = parsed.protocol.slice(0, -1);
   if (pattern === '<all_urls>') {
@@ -1462,33 +1555,53 @@ function matchesPattern(pattern, parsed) {
     return false;
   }
   if (host !== '' && host !== '*') {
-    const portMatch = /^(\[[0-9a-fA-F:]+\]|[^:]+):(\*|\d+)$/.exec(host);
-    const patternHost = (portMatch ? portMatch[1] : host).toLowerCase();
-    const patternPort = portMatch ? portMatch[2] : null;
-    if (patternHost !== '*') {
-      if (patternHost.startsWith('*.')) {
-        const baseHost = patternHost.slice(2);
-        if (
-          parsed.hostname !== baseHost &&
-          !parsed.hostname.endsWith('.' + baseHost)
-        ) {
+    const urlHost = parsed.hostname.replace(/\.+$/, '');
+    if (scheme === 'file') {
+      if (host.startsWith('*.')) {
+        const baseHost = canonicalizeHost(host.slice(2));
+        if (baseHost === null) return false;
+        if (urlHost !== baseHost && !urlHost.endsWith('.' + baseHost)) {
           return false;
         }
-      } else if (parsed.hostname !== patternHost) {
-        return false;
+      } else {
+        let fileHost;
+        try {
+          fileHost = new URL(`file://${host}/`).hostname.replace(/\.+$/, '');
+        } catch {
+          return false;
+        }
+        if (urlHost !== fileHost) return false;
       }
-    }
-    if (patternPort !== null && patternPort !== '*') {
-      const effectivePort =
-        parsed.port ||
-        (urlScheme === 'http'
-          ? '80'
-          : urlScheme === 'https'
-            ? '443'
-            : urlScheme === 'ftp'
-              ? '21'
-              : '');
-      if (effectivePort !== patternPort) return false;
+    } else {
+      const portMatch = /^(\[[0-9a-fA-F:]+\]|[^:]+):(\*|\d+)$/.exec(host);
+      const rawHost = portMatch ? portMatch[1] : host;
+      const patternPort = portMatch ? portMatch[2] : null;
+      if (rawHost !== '*') {
+        const isSubdomain = rawHost.startsWith('*.');
+        const baseHost = canonicalizeHost(
+          isSubdomain ? rawHost.slice(2) : rawHost
+        );
+        if (baseHost === null) return false;
+        if (isSubdomain) {
+          if (urlHost !== baseHost && !urlHost.endsWith('.' + baseHost)) {
+            return false;
+          }
+        } else if (urlHost !== baseHost) {
+          return false;
+        }
+      }
+      if (patternPort !== null && patternPort !== '*') {
+        const effectivePort =
+          parsed.port ||
+          (urlScheme === 'http'
+            ? '80'
+            : urlScheme === 'https'
+              ? '443'
+              : urlScheme === 'ftp'
+                ? '21'
+                : '');
+        if (effectivePort !== patternPort) return false;
+      }
     }
   }
   return matchGlob(parsed.pathname + parsed.search, path);

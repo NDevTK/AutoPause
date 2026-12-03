@@ -108,6 +108,19 @@ chrome.storage.onChanged.addListener((result, areaName) => {
       hasProperty(options, 'pauseonmic');
     const webAudioChanged =
       hasProperty(prevOptions, 'webaudio') !== hasProperty(options, 'webaudio');
+    if (
+      hasProperty(prevOptions, 'muteonpause') &&
+      !hasProperty(options, 'muteonpause')
+    ) {
+      for (const id of [...state.mutedMedia]) {
+        if (state.media.has(id)) {
+          state.mutedMedia.delete(id);
+          state.mutedTabs.delete(id);
+          setTabMuted(id, false);
+        }
+      }
+      save();
+    }
     if (micChanged) {
       if (hasProperty(options, 'pauseonmic')) {
         if (hasTabSharingState) {
@@ -180,6 +193,42 @@ function releaseTab(tabId) {
   }
 }
 
+async function reattachTab(tab) {
+  const tabId = tab.id;
+  if (
+    !tabId ||
+    state.ignoredTabs.has(tabId) ||
+    (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
+  )
+    return;
+  const pipId = getPiPTabId(tabId);
+  const pipTab =
+    pipId !== null ? await chrome.tabs.get(pipId).catch(() => null) : null;
+  if (
+    state.ignoredTabs.has(tabId) ||
+    (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
+  )
+    return;
+  if (pipTab?.audible) state.audiblePiP.add(tabId);
+  if (
+    hasTabSharingState &&
+    hasProperty(options, 'pauseonmic') &&
+    (tab.sharingState?.microphone || pipTab?.sharingState?.microphone)
+  ) {
+    onMicStart(tab, true);
+  }
+  if (!isUrlExcluded(tab.url)) {
+    await send(tabId, 'new');
+  }
+  if ((tab.audible || pipTab?.audible) && !state.media.has(tabId)) {
+    await applyAudibleChange(
+      tab,
+      true,
+      Boolean(!tab.audible && pipTab?.audible)
+    );
+  }
+}
+
 async function handleExcludeChange(prevExclude) {
   await initializationCompletePromise;
   if (prevExclude.some((p) => !exclude.includes(p))) {
@@ -218,19 +267,8 @@ async function handleExcludeChange(prevExclude) {
         state.otherTabs.delete(tab.id);
         onPause(tab.id);
       }
-    } else if (wasExcluded && !state.ignoredTabs.has(tab.id)) {
-      const pipId = getPiPTabId(tab.id);
-      const pipTab =
-        pipId !== null ? await chrome.tabs.get(pipId).catch(() => null) : null;
-      if (pipTab?.audible) state.audiblePiP.add(tab.id);
-      if (
-        hasTabSharingState &&
-        hasProperty(options, 'pauseonmic') &&
-        (tab.sharingState?.microphone || pipTab?.sharingState?.microphone)
-      ) {
-        onMicStart(tab, true);
-      }
-      send(tab.id, 'new');
+    } else if (wasExcluded) {
+      await reattachTab(tab);
     }
   }
   save();
@@ -255,27 +293,7 @@ function setIgnoredTab(tabId, enabled = !state.ignoredTabs.has(tabId)) {
     chrome.tabs
       .get(tabId)
       .then(async (tab) => {
-        if (state.ignoredTabs.has(tabId)) return;
-        const pipId = getPiPTabId(tabId);
-        const pipTab =
-          pipId !== null
-            ? await chrome.tabs.get(pipId).catch(() => null)
-            : null;
-        if (state.ignoredTabs.has(tabId)) return;
-        if (pipTab?.audible) state.audiblePiP.add(tabId);
-        if (
-          hasTabSharingState &&
-          hasProperty(options, 'pauseonmic') &&
-          (tab.sharingState?.microphone || pipTab?.sharingState?.microphone)
-        ) {
-          onMicStart(tab, true);
-        }
-        if (!isUrlExcluded(tab.url)) {
-          send(tabId, 'new');
-        } else if (tab.audible || pipTab?.audible) {
-          state.otherTabs.add(tabId);
-          onPlay(tab);
-        }
+        await reattachTab(tab);
         save();
       })
       .catch(() => {});
@@ -288,16 +306,44 @@ function setIgnoredTab(tabId, enabled = !state.ignoredTabs.has(tabId)) {
   }
 }
 
-function setAutoPauseWindowId(
+let windowLimitSeq = 0;
+
+async function setAutoPauseWindowId(
   windowId,
   enabled = state.autoPauseWindow !== windowId
 ) {
   if (windowId === chrome.windows.WINDOW_ID_NONE) return;
+  const prevWindowId = state.autoPauseWindow;
   if (enabled) {
+    if (prevWindowId === windowId) return;
     state.autoPauseWindow = windowId;
-  } else if (state.autoPauseWindow === windowId) {
+  } else if (prevWindowId === windowId) {
     state.autoPauseWindow = null;
+  } else {
+    return;
   }
+  save();
+  const seq = ++windowLimitSeq;
+  const tabs = await chrome.tabs.query({});
+  if (seq !== windowLimitSeq) return;
+  for (const tab of tabs) {
+    if (!tab.id || state.pipOpeners.has(tab.id)) continue;
+    if (state.autoPauseWindow !== null) {
+      if (tab.windowId !== state.autoPauseWindow) {
+        releaseTab(tab.id);
+        state.micTabs.delete(tab.id);
+        state.audiblePiP.delete(tab.id);
+        remove(tab.id);
+      } else if (prevWindowId !== null && tab.windowId !== prevWindowId) {
+        await reattachTab(tab);
+        if (seq !== windowLimitSeq) return;
+      }
+    } else if (tab.windowId !== prevWindowId) {
+      await reattachTab(tab);
+      if (seq !== windowLimitSeq) return;
+    }
+  }
+  save();
 }
 
 function setManualPaused(enabled = !state.manualPaused) {
@@ -797,6 +843,20 @@ chrome.tabs.onDetached.addListener(async (id) => {
   state.micTabs.delete(id);
   remove(id);
   save();
+});
+
+chrome.tabs.onAttached.addListener(async (id, info) => {
+  await initializationCompletePromise;
+  if (
+    state.autoPauseWindow === null ||
+    info.newWindowId !== state.autoPauseWindow
+  )
+    return;
+  const tab = await chrome.tabs.get(id).catch(() => null);
+  if (tab) {
+    await reattachTab(tab);
+    save();
+  }
 });
 
 // Handle keyboard shortcuts.

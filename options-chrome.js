@@ -1,13 +1,14 @@
-'use strict';
 /* global chrome */
-const hostPattern = '(?:\\*|(?:\\*\\.)?[^*/:?#@\\[\\]]+|\\[[0-9a-fA-F:]+\\])';
-const portPattern =
-  '(?:\\*|6553[0-5]|655[0-2]\\d|65[0-4]\\d{2}|6[0-4]\\d{3}|[1-5]\\d{4}|[1-9]\\d{0,3}|0)';
-var matchPatternRegex = new RegExp(
-  `^(?:(?:https?|ftp):\\/\\/${hostPattern}(?::${portPattern})?|\\*:\\/\\/${hostPattern}(?::\\*)?|file:\\/\\/${hostPattern}?)\\/.*$`
-);
+export function isValidPatternPort(scheme, port) {
+  if (port === '*') return scheme !== 'file';
+  return (
+    (scheme === 'http' || scheme === 'https' || scheme === 'ftp') &&
+    /^(?:0|[1-9]\d{0,4})$/.test(port) &&
+    Number(port) <= 65535
+  );
+}
 
-function getSiteExclude(url) {
+export function getSiteExclude(url) {
   return {
     pattern: `${url.origin}/*`,
     label: `Exclude ${url.origin}`

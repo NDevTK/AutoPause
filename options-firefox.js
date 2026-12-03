@@ -1,10 +1,10 @@
-'use strict';
 /* global browser */
 // Firefox match patterns do not support port numbers (Bugzilla 1362809).
-var matchPatternRegex =
-  /^(?:(?:https?|ftp|\*):\/\/(?:\*|(?:\*\.)?[^*/:?#@\[\]]+|\[[0-9a-fA-F:]+\])|file:\/\/(?:\*|(?:\*\.)?[^*/:?#@\[\]]+)?)\/.*$/;
+export function isValidPatternPort() {
+  return false;
+}
 
-function getSiteExclude(url) {
+export function getSiteExclude(url) {
   const hostOrigin = `${url.protocol}//${url.hostname}`;
   return {
     pattern: `${hostOrigin}/*`,
@@ -16,10 +16,13 @@ function getSiteExclude(url) {
 
 var commands = [];
 var shortcuts = document.getElementById('shortcuts');
+var shortcutError = null;
 var saveBtn = null;
 
-function commandsUpdate() {
-  commands.forEach(async (command) => {
+async function commandsUpdate() {
+  const invalidNames = [];
+  let updated = false;
+  for (const command of commands) {
     const id = command.name + 'shortcut';
     const element = document.getElementById(id);
     if (element.value !== command.shortcut) {
@@ -28,12 +31,30 @@ function commandsUpdate() {
           name: command.name,
           shortcut: element.value
         });
+        element.setCustomValidity('');
+        updated = true;
       } catch {
-        alert('Invalid shortcut used.');
+        element.setCustomValidity('Invalid shortcut used.');
+        invalidNames.push(command.description || command.name);
       }
-      getCommands();
+    } else {
+      element.setCustomValidity('');
     }
-  });
+  }
+  if (shortcutError) {
+    if (invalidNames.length > 0) {
+      shortcutError.textContent = `Invalid shortcut for: ${invalidNames.join(', ')}`;
+      shortcutError.hidden = false;
+      const firstInvalid = shortcuts.querySelector('input:invalid');
+      firstInvalid?.reportValidity();
+    } else {
+      shortcutError.textContent = '';
+      shortcutError.hidden = true;
+    }
+  }
+  if (updated && invalidNames.length === 0) {
+    getCommands();
+  }
 }
 
 shortcuts.addEventListener('keyup', (event) => {
@@ -52,6 +73,7 @@ async function getCommands() {
     const element = document.getElementById(id);
     if (element) {
       element.value = command.shortcut;
+      element.setCustomValidity('');
       return;
     }
     const label = document.createElement('label');
@@ -61,14 +83,26 @@ async function getCommands() {
     input.type = 'text';
     input.id = id;
     input.value = command.shortcut;
+    input.addEventListener('input', () => {
+      input.setCustomValidity('');
+      if (shortcutError && !shortcuts.querySelector('input:invalid')) {
+        shortcutError.textContent = '';
+        shortcutError.hidden = true;
+      }
+    });
     label.appendChild(input);
-    if (saveBtn) {
-      shortcuts.insertBefore(label, saveBtn);
+    if (shortcutError) {
+      shortcuts.insertBefore(label, shortcutError);
     } else {
       shortcuts.appendChild(label);
     }
   });
   if (!saveBtn) {
+    shortcutError = document.createElement('p');
+    shortcutError.className = 'error';
+    shortcutError.setAttribute('role', 'alert');
+    shortcutError.hidden = true;
+    shortcuts.appendChild(shortcutError);
     saveBtn = document.createElement('div');
     saveBtn.className = 'actions';
     const btn = document.createElement('button');

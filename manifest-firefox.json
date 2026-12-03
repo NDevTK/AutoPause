@@ -68,7 +68,8 @@
   },
   "permissions": ["storage", "scripting"],
   "background": {
-    "scripts": ["background.js"]
+    "scripts": ["background.js"],
+    "type": "module"
   },
   "icons": {"48": "icon48.png"},
   "browser_specific_settings": {

@@ -1,5 +1,6 @@
-'use strict';
-/* global chrome, getSiteExclude, matchPatternRegex */
+/* global chrome */
+import {parseMatchPattern} from './match-pattern.js';
+import {getSiteExclude, isValidPatternPort} from './options-browser.js';
 var permissions = [];
 var options = {};
 
@@ -25,6 +26,7 @@ const supported = [
 
 var userinput = document.getElementById('userinput');
 var exclude = document.getElementById('exclude');
+var permissionError = document.getElementById('permissionerror');
 var excludeList = [];
 var currentSitePattern = null;
 var currentTab = null;
@@ -40,8 +42,19 @@ var sessionState = {
   manualPaused: false
 };
 
+function clearPermissionError() {
+  if (permissionError && userinput.validity.valid && exclude.validity.valid) {
+    permissionError.textContent = '';
+    permissionError.hidden = true;
+  }
+}
+
 // User presses enter in site inputs
 for (const input of [userinput, exclude]) {
+  input.addEventListener('input', () => {
+    input.setCustomValidity('');
+    clearPermissionError();
+  });
   input.addEventListener('keyup', (event) => {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -77,16 +90,15 @@ function syncTabContext() {
     sessionState.manualPaused
   );
   if (!currentTab) return;
-  document.getElementById('tabignore').checked = Array.isArray(
-    sessionState.ignoredTabs
-  )
+  const isIgnored = Array.isArray(sessionState.ignoredTabs)
     ? sessionState.ignoredTabs.includes(currentTab.id)
     : false;
-  document.getElementById('tabbackground').checked = Array.isArray(
-    sessionState.backgroundaudio
-  )
+  document.getElementById('tabignore').checked = isIgnored;
+  const tabBackground = document.getElementById('tabbackground');
+  tabBackground.checked = Array.isArray(sessionState.backgroundaudio)
     ? sessionState.backgroundaudio.includes(currentTab.id)
     : false;
+  tabBackground.disabled = isIgnored;
   document.getElementById('winautopause').checked =
     sessionState.autoPauseWindow === currentTab.windowId;
 }
@@ -332,38 +344,8 @@ function autoComplete(e) {
 autoComplete(userinput);
 autoComplete(exclude);
 
-function canonicalizeHost(host) {
-  if (!host) return null;
-  try {
-    const url = new URL(`http://${host}`);
-    if (
-      url.username !== '' ||
-      url.password !== '' ||
-      url.port !== '' ||
-      url.pathname !== '/' ||
-      url.search !== '' ||
-      url.hash !== ''
-    ) {
-      return null;
-    }
-    return url.hostname.replace(/\.+$/, '') || null;
-  } catch {
-    return null;
-  }
-}
-
 function isValidMatchPattern(domain) {
-  if (domain === '<all_urls>') return true;
-  if (!matchPatternRegex.test(domain)) return false;
-  const match = /^(https?|file|ftp|\*):\/\/([^/]*)\//.exec(domain);
-  if (!match) return false;
-  const host = match[2];
-  if (host === '' || host === '*') return true;
-  const portMatch = /^(\[[0-9a-fA-F:]+\]|[^:]+):(\*|\d+)$/.exec(host);
-  const rawHost = portMatch ? portMatch[1] : host;
-  if (rawHost === '*') return true;
-  const bareHost = rawHost.startsWith('*.') ? rawHost.slice(2) : rawHost;
-  return canonicalizeHost(bareHost) !== null;
+  return parseMatchPattern(domain, isValidPatternPort) !== null;
 }
 
 function permissionUpdate() {
@@ -373,17 +355,35 @@ function permissionUpdate() {
   const rawExclude = exclude.value.trim()
     ? exclude.value.trim().split(/\s+/)
     : [];
-  const invalid = [
-    ...new Set(
-      [...rawDomains, ...rawExclude].filter(
-        (pattern) => !isValidMatchPattern(pattern)
-      )
-    )
+  const invalidDomains = [
+    ...new Set(rawDomains.filter((pattern) => !isValidMatchPattern(pattern)))
   ];
-  if (invalid.length > 0) {
-    alert(`Invalid match pattern: ${invalid.join(', ')}`);
+  const invalidExclude = [
+    ...new Set(rawExclude.filter((pattern) => !isValidMatchPattern(pattern)))
+  ];
+
+  userinput.setCustomValidity(
+    invalidDomains.length > 0
+      ? `Invalid match pattern: ${invalidDomains.join(', ')}`
+      : ''
+  );
+  exclude.setCustomValidity(
+    invalidExclude.length > 0
+      ? `Invalid match pattern: ${invalidExclude.join(', ')}`
+      : ''
+  );
+
+  if (invalidDomains.length > 0 || invalidExclude.length > 0) {
+    const allInvalid = [...new Set([...invalidDomains, ...invalidExclude])];
+    if (permissionError) {
+      permissionError.textContent = `Invalid match pattern: ${allInvalid.join(', ')}`;
+      permissionError.hidden = false;
+    }
+    (invalidDomains.length > 0 ? userinput : exclude).reportValidity();
     return;
   }
+
+  clearPermissionError();
 
   const domains = [...new Set(rawDomains)];
   const add = domains.filter((domain) => !permissions.includes(domain));

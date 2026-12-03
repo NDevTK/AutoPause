@@ -1,5 +1,5 @@
-'use strict';
-/* global chrome, browser */
+/* global chrome */
+import {matchesUrlPattern} from './match-pattern.js';
 var state = {};
 
 const resumelimit = 5;
@@ -9,9 +9,7 @@ const pendingAudible = new Map();
 const pendingWebAudio = new Map();
 const pendingPiPTokens = new Map();
 const lastResumed = new Map();
-const hasTabSharingState =
-  typeof browser !== 'undefined' &&
-  typeof browser.runtime?.getBrowserInfo === 'function';
+let hasTabSharingState = false;
 let focusTimer = null;
 const setItems = [
   'media',
@@ -44,6 +42,7 @@ state.micTabs = new Set(); // Tab IDs with an active microphone stream.
 state.manualPaused = false;
 state.autoPauseWindow = null;
 state.locked = false;
+state.hasTabSharingState = null;
 
 let resolveInitialization;
 const initializationCompletePromise = new Promise((resolve) => {
@@ -88,6 +87,7 @@ async function restore() {
   if (state.activeTab !== null && state.ignoredTabs.has(state.activeTab)) {
     state.activeTab = null;
   }
+  let probeTab = null;
   if (state.activeTab === null) {
     const [activeTab] = await chrome.tabs
       .query(
@@ -96,11 +96,24 @@ async function restore() {
           : {active: true, lastFocusedWindow: true}
       )
       .catch(() => []);
+    probeTab = activeTab ?? null;
     if (activeTab && typeof activeTab.id === 'number' && activeTab.id >= 0) {
       const resolvedId = state.pipOpeners.get(activeTab.id) ?? activeTab.id;
       if (!state.ignoredTabs.has(resolvedId)) {
         state.activeTab = resolvedId;
       }
+    }
+  }
+  if (typeof state.hasTabSharingState === 'boolean') {
+    hasTabSharingState = state.hasTabSharingState;
+  } else {
+    if (!probeTab) {
+      [probeTab] = await chrome.tabs.query({}).catch(() => []);
+    }
+    if (probeTab) {
+      hasTabSharingState =
+        typeof probeTab.sharingState?.microphone === 'boolean';
+      state.hasTabSharingState = hasTabSharingState;
     }
   }
   resolveInitialization();
@@ -110,9 +123,10 @@ async function restore() {
 restore();
 
 // Security: chrome.storage.sync is not safe from website content scripts.
-chrome.storage.onChanged.addListener((result, areaName) => {
+chrome.storage.onChanged.addListener(async (result, areaName) => {
   // Security: onChanged fires for every storage area; settings only live in sync.
   if (areaName !== 'sync') return;
+  await initializationCompletePromise;
   if (
     typeof result.options === 'object' &&
     result.options !== null &&
@@ -301,7 +315,7 @@ function setBackgroundAudioTab(
 ) {
   if (!enabled) {
     state.backgroundaudio.delete(tabId);
-  } else {
+  } else if (!state.ignoredTabs.has(tabId)) {
     // Currently only has one tab
     state.backgroundaudio.clear();
     state.backgroundaudio.add(tabId);
@@ -1337,6 +1351,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     return remove(tabId);
   }
   if (typeof changeInfo.sharingState?.microphone === 'boolean') {
+    hasTabSharingState = true;
+    state.hasTabSharingState = true;
     if (changeInfo.sharingState.microphone) {
       if (hasProperty(options, 'pauseonmic')) onMicStart(tab, true);
     } else if (!isPiP || !tab.sharingState?.microphone) {
@@ -1489,124 +1505,6 @@ function toggleOption(o) {
   });
 }
 
-function matchGlob(text, pattern) {
-  if (pattern === '/*') return text.startsWith('/');
-  let ti = 0;
-  let pi = 0;
-  let starIdx = -1;
-  let matchIdx = 0;
-  while (ti < text.length) {
-    if (pi < pattern.length && pattern[pi] === text[ti]) {
-      ti++;
-      pi++;
-    } else if (pi < pattern.length && pattern[pi] === '*') {
-      starIdx = pi++;
-      matchIdx = ti;
-    } else if (starIdx !== -1) {
-      pi = starIdx + 1;
-      ti = ++matchIdx;
-    } else {
-      return false;
-    }
-  }
-  while (pi < pattern.length && pattern[pi] === '*') pi++;
-  return pi === pattern.length;
-}
-
-function canonicalizeHost(host) {
-  if (!host) return null;
-  try {
-    const url = new URL(`http://${host}`);
-    if (
-      url.username !== '' ||
-      url.password !== '' ||
-      url.port !== '' ||
-      url.pathname !== '/' ||
-      url.search !== '' ||
-      url.hash !== ''
-    ) {
-      return null;
-    }
-    return url.hostname.replace(/\.+$/, '') || null;
-  } catch {
-    return null;
-  }
-}
-
-function matchesPattern(pattern, parsed) {
-  const urlScheme = parsed.protocol.slice(0, -1);
-  if (pattern === '<all_urls>') {
-    return (
-      urlScheme === 'http' ||
-      urlScheme === 'https' ||
-      urlScheme === 'file' ||
-      urlScheme === 'ftp'
-    );
-  }
-  const match = /^(https?|file|ftp|\*):\/\/([^/]*)(\/.*)$/.exec(pattern);
-  if (!match || (match[2] === '' && match[1] !== 'file')) {
-    console.error('Invalid pattern:', pattern);
-    return false;
-  }
-  const [, scheme, host, path] = match;
-  if (scheme === '*') {
-    if (urlScheme !== 'http' && urlScheme !== 'https') return false;
-  } else if (urlScheme !== scheme) {
-    return false;
-  }
-  if (host !== '' && host !== '*') {
-    const urlHost = parsed.hostname.replace(/\.+$/, '');
-    if (scheme === 'file') {
-      if (host.startsWith('*.')) {
-        const baseHost = canonicalizeHost(host.slice(2));
-        if (baseHost === null) return false;
-        if (urlHost !== baseHost && !urlHost.endsWith('.' + baseHost)) {
-          return false;
-        }
-      } else {
-        let fileHost;
-        try {
-          fileHost = new URL(`file://${host}/`).hostname.replace(/\.+$/, '');
-        } catch {
-          return false;
-        }
-        if (urlHost !== fileHost) return false;
-      }
-    } else {
-      const portMatch = /^(\[[0-9a-fA-F:]+\]|[^:]+):(\*|\d+)$/.exec(host);
-      const rawHost = portMatch ? portMatch[1] : host;
-      const patternPort = portMatch ? portMatch[2] : null;
-      if (rawHost !== '*') {
-        const isSubdomain = rawHost.startsWith('*.');
-        const baseHost = canonicalizeHost(
-          isSubdomain ? rawHost.slice(2) : rawHost
-        );
-        if (baseHost === null) return false;
-        if (isSubdomain) {
-          if (urlHost !== baseHost && !urlHost.endsWith('.' + baseHost)) {
-            return false;
-          }
-        } else if (urlHost !== baseHost) {
-          return false;
-        }
-      }
-      if (patternPort !== null && patternPort !== '*') {
-        const effectivePort =
-          parsed.port ||
-          (urlScheme === 'http'
-            ? '80'
-            : urlScheme === 'https'
-              ? '443'
-              : urlScheme === 'ftp'
-                ? '21'
-                : '');
-        if (effectivePort !== patternPort) return false;
-      }
-    }
-  }
-  return matchGlob(parsed.pathname + parsed.search, path);
-}
-
 function isUrlExcluded(url, extra = [], list = exclude) {
   if (typeof url !== 'string' || url.length === 0) return false;
   if (list.length === 0 && extra.length === 0) return false;
@@ -1616,7 +1514,9 @@ function isUrlExcluded(url, extra = [], list = exclude) {
   } catch {
     return false;
   }
-  return list.concat(extra).some((pattern) => matchesPattern(pattern, parsed));
+  return list
+    .concat(extra)
+    .some((pattern) => matchesUrlPattern(pattern, parsed));
 }
 
 let scriptUpdateQueue = Promise.resolve();

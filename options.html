@@ -4,8 +4,7 @@
     <meta charset="utf-8" />
     <title>AutoPause</title>
     <link rel="stylesheet" href="options.css" />
-    <script src="options-browser.js" defer></script>
-    <script src="options.js" defer></script>
+    <script type="module" src="options.js"></script>
   </head>
   <body>
     <section id="tabcontext" class="card">
@@ -65,6 +64,7 @@
           id="exclude"
           placeholder="Examples: zoom or https://meet.google.com/* https://discord.com/* https://teams.live.com/*" />
       </label>
+      <p id="permissionerror" class="error" role="alert" hidden></p>
       <div class="actions">
         <button id="savepermissions" type="button">Save sites</button>
         <span class="hint">Or press Enter after editing</span>

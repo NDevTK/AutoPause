@@ -70,7 +70,8 @@
   },
   "permissions": ["storage", "scripting", "idle"],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   },
   "icons": {"48": "icon48.png"},
   "action": {

@@ -107,8 +107,23 @@ h2 {
   border-color: transparent;
 }
 
-#userinput:invalid {
+#userinput:invalid,
+#exclude:invalid,
+#shortcuts input:invalid {
   border-color: #ff6b6b;
+}
+
+#userinput:invalid:focus,
+#exclude:invalid:focus,
+#shortcuts input:invalid:focus {
+  outline-color: #ff6b6b;
+}
+
+.error {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  color: #ff6b6b;
+  overflow-wrap: anywhere;
 }
 
 .option-row {
@@ -140,12 +155,22 @@ h2 {
   cursor: pointer;
 }
 
+.option-row:has(input:disabled) label {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .option-row input[type='checkbox'] {
   width: 16px;
   height: 16px;
   accent-color: #3282b8;
   cursor: pointer;
   flex-shrink: 0;
+}
+
+.option-row input[type='checkbox']:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .actions {

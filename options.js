@@ -1,5 +1,5 @@
 /* global chrome */
-import {parseMatchPattern} from './match-pattern.js';
+import {isValidMatchPattern} from './match-pattern.js';
 import {getSiteExclude, isValidPatternPort} from './options-browser.js';
 var permissions = [];
 var options = {};
@@ -344,34 +344,24 @@ function getPermissions() {
 
 getPermissions();
 
-function isValidAllowedPattern(domain) {
-  const parsed = parseMatchPattern(domain, isValidPatternPort);
-  return parsed !== null && (parsed.allUrls || parsed.path === '/*');
-}
-
-function isValidExcludePattern(domain) {
-  return parseMatchPattern(domain, isValidPatternPort) !== null;
-}
-
-function formatAllowedError(invalidDomains) {
-  const pathOnly = invalidDomains.every(isValidExcludePattern);
-  return pathOnly
-    ? `Allowed sites must use /* path: ${invalidDomains.join(', ')}`
-    : `Invalid match pattern: ${invalidDomains.join(', ')}`;
+function isValidSitePattern(domain) {
+  return isValidMatchPattern(domain, isValidPatternPort);
 }
 
 function permissionUpdate() {
   const rawDomains = userinput.value.trim().split(/\s+/).filter(Boolean);
   const rawExclude = exclude.value.trim().split(/\s+/).filter(Boolean);
   const invalidDomains = [
-    ...new Set(rawDomains.filter((pattern) => !isValidAllowedPattern(pattern)))
+    ...new Set(rawDomains.filter((pattern) => !isValidSitePattern(pattern)))
   ];
   const invalidExclude = [
-    ...new Set(rawExclude.filter((pattern) => !isValidExcludePattern(pattern)))
+    ...new Set(rawExclude.filter((pattern) => !isValidSitePattern(pattern)))
   ];
 
   const domainError =
-    invalidDomains.length > 0 ? formatAllowedError(invalidDomains) : '';
+    invalidDomains.length > 0
+      ? `Invalid match pattern: ${invalidDomains.join(', ')}`
+      : '';
   const excludeError =
     invalidExclude.length > 0
       ? `Invalid match pattern: ${invalidExclude.join(', ')}`

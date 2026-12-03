@@ -133,7 +133,7 @@ chrome.storage.onChanged.addListener(async (result, areaName) => {
         (!hasProperty(prevOptions, 'webaudio') &&
           hasProperty(options, 'webaudio'))
       ) {
-        updateExtensionScripts();
+        updateExtensionScripts({injectOptional: true});
       } else {
         updateContentScripts();
       }
@@ -159,7 +159,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
       chrome.storage[area].setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'});
   }
   await initializationCompletePromise;
-  updateExtensionScripts();
+  updateExtensionScripts({injectOptional: true});
   if (details.reason === 'install') {
     chrome.runtime.openOptionsPage();
   }
@@ -259,7 +259,7 @@ function handleExcludeChange(prevExclude) {
     if (prevExclude.some((p) => !exclude.includes(p))) {
       await syncExtensionScripts();
     } else {
-      await updateContentScripts();
+      await syncContentScripts();
     }
     const excludedTabs = await queryMatchingTabs(exclude);
     await Promise.all(excludedTabs.map((tab) => disableTab(tab)));
@@ -1459,91 +1459,102 @@ async function queryMatchingTabs(patterns) {
   return await chrome.tabs.query({url: patterns});
 }
 
-let scriptUpdateQueue = Promise.resolve();
+let scriptSyncQueue = Promise.resolve();
 
-function updateContentScripts() {
-  const run = scriptUpdateQueue.then(async () => {
-    await initializationCompletePromise;
-    const p = await chrome.permissions.getAll();
-    if (p.origins.length < 1) {
-      await chrome.scripting.unregisterContentScripts();
-      return [];
-    }
-    const registered = await chrome.scripting.getRegisteredContentScripts();
-    const existingIds = new Set(registered.map((s) => s.id));
-    const mainExclude = exclude
-      .concat(unsupportedScripts)
-      .concat(unsupportedWindowScripts);
-    const scripts = [
-      {
-        id: 'ContentScript',
-        js: ['ContentScript.js'],
-        matches: p.origins,
-        excludeMatches: exclude.concat(unsupportedScripts),
-        allFrames: true,
-        matchOriginAsFallback: true,
-        runAt: 'document_start'
-      },
-      {
-        id: 'WindowScript',
-        js: ['WindowScript.js'],
-        matches: p.origins,
-        excludeMatches: mainExclude,
-        allFrames: true,
-        matchOriginAsFallback: true,
-        runAt: 'document_start',
-        world: 'MAIN'
-      }
-    ];
-    if (hasProperty(options, 'pauseonmic')) {
-      scripts.push({
-        id: 'MicrophoneScript',
-        js: ['MicrophoneScript.js'],
-        matches: p.origins,
-        excludeMatches: mainExclude,
-        allFrames: true,
-        matchOriginAsFallback: true,
-        runAt: 'document_start',
-        world: 'MAIN'
-      });
-    }
-    if (hasProperty(options, 'webaudio')) {
-      scripts.push({
-        id: 'WebAudioScript',
-        js: ['WebAudioScript.js'],
-        matches: p.origins,
-        excludeMatches: mainExclude,
-        allFrames: true,
-        matchOriginAsFallback: true,
-        runAt: 'document_start',
-        world: 'MAIN'
-      });
-    }
-    const desiredIds = new Set(scripts.map((s) => s.id));
-    const toUpdate = scripts.filter((s) => existingIds.has(s.id));
-    const toRegister = scripts.filter((s) => !existingIds.has(s.id));
-    const toRemove = [...existingIds].filter((id) => !desiredIds.has(id));
-    if (toUpdate.length > 0) {
-      await chrome.scripting.updateContentScripts(toUpdate);
-    }
-    if (toRegister.length > 0) {
-      await chrome.scripting.registerContentScripts(toRegister);
-    }
-    if (toRemove.length > 0) {
-      await chrome.scripting.unregisterContentScripts({ids: toRemove});
-    }
-    return p.origins;
-  });
-  scriptUpdateQueue = run.catch(() => {});
+function queueScriptSync(fn) {
+  const run = scriptSyncQueue.then(fn);
+  scriptSyncQueue = run.catch((err) => console.error(err));
   return run;
 }
 
-async function injectOptionalScripts(tab) {
+async function syncContentScripts() {
+  await initializationCompletePromise;
+  const p = await chrome.permissions.getAll();
+  if (p.origins.length < 1) {
+    await chrome.scripting.unregisterContentScripts();
+    return [];
+  }
+  const registered = await chrome.scripting.getRegisteredContentScripts();
+  const existingIds = new Set(registered.map((s) => s.id));
+  const mainExclude = exclude
+    .concat(unsupportedScripts)
+    .concat(unsupportedWindowScripts);
+  const scripts = [
+    {
+      id: 'ContentScript',
+      js: ['ContentScript.js'],
+      matches: p.origins,
+      excludeMatches: exclude.concat(unsupportedScripts),
+      allFrames: true,
+      matchOriginAsFallback: true,
+      runAt: 'document_start'
+    },
+    {
+      id: 'WindowScript',
+      js: ['WindowScript.js'],
+      matches: p.origins,
+      excludeMatches: mainExclude,
+      allFrames: true,
+      matchOriginAsFallback: true,
+      runAt: 'document_start',
+      world: 'MAIN'
+    }
+  ];
+  if (hasProperty(options, 'pauseonmic')) {
+    scripts.push({
+      id: 'MicrophoneScript',
+      js: ['MicrophoneScript.js'],
+      matches: p.origins,
+      excludeMatches: mainExclude,
+      allFrames: true,
+      matchOriginAsFallback: true,
+      runAt: 'document_start',
+      world: 'MAIN'
+    });
+  }
+  if (hasProperty(options, 'webaudio')) {
+    scripts.push({
+      id: 'WebAudioScript',
+      js: ['WebAudioScript.js'],
+      matches: p.origins,
+      excludeMatches: mainExclude,
+      allFrames: true,
+      matchOriginAsFallback: true,
+      runAt: 'document_start',
+      world: 'MAIN'
+    });
+  }
+  const desiredIds = new Set(scripts.map((s) => s.id));
+  const toUpdate = scripts.filter((s) => existingIds.has(s.id));
+  const toRegister = scripts.filter((s) => !existingIds.has(s.id));
+  const toRemove = [...existingIds].filter((id) => !desiredIds.has(id));
+  if (toUpdate.length > 0) {
+    await chrome.scripting.updateContentScripts(toUpdate);
+  }
+  if (toRegister.length > 0) {
+    await chrome.scripting.registerContentScripts(toRegister);
+  }
+  if (toRemove.length > 0) {
+    await chrome.scripting.unregisterContentScripts({ids: toRemove});
+  }
+  return p.origins;
+}
+
+function updateContentScripts() {
+  return queueScriptSync(syncContentScripts);
+}
+
+function getOptionalScriptFiles() {
   const files = [];
   if (hasProperty(options, 'pauseonmic')) {
     files.push('MicrophoneScript.js');
   }
   if (hasProperty(options, 'webaudio')) files.push('WebAudioScript.js');
+  return files;
+}
+
+async function injectOptionalScripts(tab) {
+  const files = getOptionalScriptFiles();
   if (files.length === 0) return;
   await chrome.scripting
     .executeScript({
@@ -1558,14 +1569,6 @@ async function injectOptionalScripts(tab) {
     .catch(() => {});
 }
 
-let scriptSyncQueue = Promise.resolve();
-
-function queueScriptSync(fn) {
-  const run = scriptSyncQueue.then(fn);
-  scriptSyncQueue = run.catch((err) => console.error(err));
-  return run;
-}
-
 async function injectTabScripts(tab, unsupportedWindowIds) {
   const results = await chrome.scripting
     .executeScript({
@@ -1577,8 +1580,11 @@ async function injectTabScripts(tab, unsupportedWindowIds) {
       injectImmediately: true
     })
     .catch(() => []);
-  const injectedNewFrame =
-    Array.isArray(results) && results.some((r) => r?.result === true);
+  const newFrameIds = Array.isArray(results)
+    ? results
+        .filter((r) => r?.result === true && typeof r.frameId === 'number')
+        .map((r) => r.frameId)
+    : [];
   if (!unsupportedWindowIds.has(tab.id)) {
     await chrome.scripting
       .executeScript({
@@ -1586,19 +1592,21 @@ async function injectTabScripts(tab, unsupportedWindowIds) {
           tabId: tab.id,
           allFrames: true
         },
-        files: ['WindowScript.js'],
+        files: ['WindowScript.js', ...getOptionalScriptFiles()],
         world: 'MAIN',
         injectImmediately: true
       })
       .catch(() => {});
-    await injectOptionalScripts(tab);
   }
-  return injectedNewFrame;
+  return newFrameIds;
 }
 
-async function syncExtensionScripts(injectSubframes = false) {
+async function syncExtensionScripts({
+  injectOptional = false,
+  injectSubframes = false
+} = {}) {
   await initializationCompletePromise;
-  const origins = await updateContentScripts();
+  const origins = await syncContentScripts();
   if (origins.length === 0) return;
   const [tabs, excludedTabs, unsupportedWindowTabs] = await Promise.all([
     queryMatchingTabs(origins),
@@ -1621,21 +1629,30 @@ async function syncExtensionScripts(injectSubframes = false) {
       try {
         await chrome.tabs.sendMessage(tab.id, {type: 'hi ya!'});
         if (canInjectAllFrames) {
-          const injectedNewFrame = await injectTabScripts(
-            tab,
-            unsupportedWindowIds
-          );
-          if (injectedNewFrame) {
-            await reattachTab(tab);
+          const newFrameIds = await injectTabScripts(tab, unsupportedWindowIds);
+          if (newFrameIds.length > 0) {
+            await Promise.all(
+              newFrameIds.map((frameId) =>
+                chrome.tabs
+                  .sendMessage(tab.id, {type: 'new'}, {frameId})
+                  .catch(() => {})
+              )
+            );
+            await reattachTab(tab, false);
             return;
           }
-        } else if (!unsupportedWindowIds.has(tab.id)) {
-          await injectOptionalScripts(tab);
         }
         const reenabled = await send(tab.id, 'enable');
         if (reenabled === 'true') {
+          if (!unsupportedWindowIds.has(tab.id)) {
+            await injectOptionalScripts(tab);
+          }
           await reattachTab(tab, false);
           return;
+        }
+        if (!injectOptional) return;
+        if (!unsupportedWindowIds.has(tab.id)) {
+          await injectOptionalScripts(tab);
         }
         if (hasProperty(options, 'pauseonmic') && !state.micTabs.has(tab.id)) {
           send(tab.id, 'syncMic');
@@ -1655,16 +1672,20 @@ async function syncExtensionScripts(injectSubframes = false) {
   );
 }
 
-function updateExtensionScripts(added) {
-  return queueScriptSync(() =>
-    syncExtensionScripts(Boolean(added?.origins?.length))
-  );
+function updateExtensionScripts(syncOptions) {
+  return queueScriptSync(() => syncExtensionScripts(syncOptions));
+}
+
+function handlePermissionsAdded(added) {
+  return updateExtensionScripts({
+    injectSubframes: Boolean(added?.origins?.length)
+  });
 }
 
 function handlePermissionsRemoved() {
   return queueScriptSync(async () => {
     await initializationCompletePromise;
-    await updateContentScripts();
+    await syncContentScripts();
     const tabs = await chrome.tabs.query({});
     await Promise.all(
       tabs.filter((tab) => !tab.url).map((tab) => disableTab(tab))
@@ -1695,5 +1716,5 @@ if (chrome.idle) {
   chrome.idle.onStateChanged.addListener(checkIdle);
 }
 
-chrome.permissions.onAdded.addListener(updateExtensionScripts);
+chrome.permissions.onAdded.addListener(handlePermissionsAdded);
 chrome.permissions.onRemoved.addListener(handlePermissionsRemoved);

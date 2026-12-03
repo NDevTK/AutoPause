@@ -17,66 +17,14 @@
 
   var AudioContexts = new Map();
 
-  var NativeEvent = window.Event;
   var messageDataGetter = window.MessageEvent
     ? Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data')?.get
     : null;
   var dispatchEventFn = EventTarget.prototype.dispatchEvent;
 
-  function isStandardProtocol(protocol) {
-    return (
-      protocol === 'http:' ||
-      protocol === 'https:' ||
-      protocol === 'file:' ||
-      protocol === 'ftp:'
-    );
-  }
-
-  function shouldStartDisabled() {
-    if (isStandardProtocol(location.protocol)) return false;
-    const visited = new Set([window]);
-    let current = window;
-    while (true) {
-      let nextWin;
-      let nextProtocol;
-      try {
-        nextWin = current === current.top ? current.opener : current.parent;
-        if (!nextWin) return true;
-        if (visited.has(nextWin)) return false;
-        visited.add(nextWin);
-        nextProtocol = nextWin.location.protocol;
-      } catch {
-        // Cross-origin or opaque sandboxed frame (e.g. sandbox="allow-scripts" or data:):
-        // cannot inspect ancestor path, fall back to matchOriginAsFallback behavior.
-        return false;
-      }
-      if (isStandardProtocol(nextProtocol)) {
-        try {
-          const probe = new NativeEvent('autopauseextension-check', {
-            cancelable: true
-          });
-          dispatchEventFn.call(nextWin, probe);
-          return !probe.defaultPrevented;
-        } catch {
-          return false;
-        }
-      }
-      current = nextWin;
-    }
-  }
-
-  var disabled = shouldStartDisabled();
-
-  window.addEventListener(
-    'autopauseextension-check',
-    (event) => {
-      if (!disabled) {
-        event.stopImmediatePropagation();
-        event.preventDefault();
-      }
-    },
-    {capture: true}
-  );
+  var isStandaloneBlank =
+    window === window.top && !window.opener && location.protocol === 'about:';
+  var disabled = isStandaloneBlank;
 
   function randomPiPToken() {
     const bytes = new Uint8Array(16);
@@ -197,7 +145,7 @@
       return;
     }
     if (disabled) {
-      if (message.type !== 'enable') return;
+      if (message.type !== 'enable' || isStandaloneBlank) return;
       disabled = false;
       sendResponse('true');
     } else if (message.type === 'enable') {

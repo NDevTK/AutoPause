@@ -859,6 +859,13 @@ chrome.tabs.onAttached.addListener(async (id, info) => {
   }
 });
 
+chrome.windows.onRemoved.addListener(async (windowId) => {
+  await initializationCompletePromise;
+  if (state.autoPauseWindow === windowId) {
+    await setAutoPauseWindowId(windowId, false);
+  }
+});
+
 // Handle keyboard shortcuts.
 async function runCommand(command) {
   await initializationCompletePromise;
@@ -1253,8 +1260,8 @@ async function denyPause(id, exclude, skipLast, allowbg, auto) {
   if (allowbg && state.backgroundaudio.has(id)) return true;
   if (skipLast && id === state.lastPlaying) return true;
   if (hasProperty(options, 'allowactive') && auto) {
-    const tab = await chrome.tabs.get(id);
-    if (tab.active) return true;
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    if (tab?.active) return true;
   }
   return false;
 }

@@ -1,5 +1,5 @@
 'use strict';
-/* global chrome */
+/* global chrome, getSiteExclude, matchPatternRegex */
 var permissions = [];
 var options = {};
 
@@ -207,13 +207,17 @@ chrome.storage.onChanged.addListener((result, areaName) => {
     };
 
     if (typeof tab.url === 'string' && /^https?:\/\//.test(tab.url)) {
+      let url = null;
       try {
-        const origin = new URL(tab.url).origin;
-        currentSitePattern = origin + '/*';
+        url = new URL(tab.url);
+      } catch {}
+      if (url) {
+        const siteExcludeInfo = getSiteExclude(url);
+        currentSitePattern = siteExcludeInfo.pattern;
         const siteExcludeRow = document.getElementById('siteexcluderow');
         const siteExcludeLabel = document.getElementById('siteexcludelabel');
         const siteExclude = document.getElementById('siteexclude');
-        siteExcludeLabel.textContent = 'Exclude ' + origin;
+        siteExcludeLabel.textContent = siteExcludeInfo.label;
         siteExcludeRow.hidden = false;
         syncSiteExcludeCheckbox();
         siteExclude.onclick = () => {
@@ -226,7 +230,7 @@ chrome.storage.onChanged.addListener((result, areaName) => {
           exclude.value = excludeList.join(' ');
           chrome.storage.sync.set({exclude: excludeList});
         };
-      } catch {}
+      }
     } else if (
       !tab.url &&
       typeof chrome.permissions?.addHostAccessRequest === 'function'
@@ -328,20 +332,23 @@ function autoComplete(e) {
 autoComplete(userinput);
 autoComplete(exclude);
 
+function isValidMatchPattern(domain) {
+  return (
+    domain === '<all_urls>' ||
+    /^file:\/\/\/.*$/.test(domain) ||
+    matchPatternRegex.test(domain)
+  );
+}
+
 function permissionUpdate() {
-  const regex = /^(https?|file|ftp|\*):\/\/(\*|\*\.[^*/]+|[^*/]+)\/.*$/;
-  const domains = userinput.value
-    .split(' ')
-    .filter((domain) => domain === '<all_urls>' || regex.test(domain));
+  const domains = userinput.value.split(' ').filter(isValidMatchPattern);
 
   const add = domains.filter((domain) => !permissions.includes(domain));
   const remove = permissions.filter(
     (permission) => !domains.includes(permission)
   );
 
-  const newExclude = exclude.value
-    .split(' ')
-    .filter((domain) => domain === '<all_urls>' || regex.test(domain));
+  const newExclude = exclude.value.split(' ').filter(isValidMatchPattern);
   excludeList = newExclude;
   chrome.storage.sync.set({exclude: newExclude});
   exclude.value = newExclude.join(' ');

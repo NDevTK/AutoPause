@@ -1,5 +1,15 @@
 'use strict';
 /* global chrome */
+var matchPatternRegex =
+  /^(https?|file|ftp|\*):\/\/(\*|(\*\.)?(\[[0-9a-fA-F:]+\]|[^*/:]+)(:(\*|\d+))?)\/.*$/;
+
+function getSiteExclude(url) {
+  return {
+    pattern: `${url.origin}/*`,
+    label: `Exclude ${url.origin}`
+  };
+}
+
 var chromeonly = document.getElementById('chromeonly');
 chromeonly.hidden = false;
 

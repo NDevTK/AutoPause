@@ -9,7 +9,6 @@ const pendingAudible = new Map();
 const pendingWebAudio = new Map();
 const pendingPiPTokens = new Map();
 const lastResumed = new Map();
-let hasTabSharingState = false;
 let focusTimer = null;
 const setItems = [
   'media',
@@ -42,7 +41,6 @@ state.micTabs = new Set(); // Tab IDs with an active microphone stream.
 state.manualPaused = false;
 state.autoPauseWindow = null;
 state.locked = false;
-state.hasTabSharingState = null;
 
 let resolveInitialization;
 const initializationCompletePromise = new Promise((resolve) => {
@@ -69,7 +67,10 @@ function updateBadge() {
 }
 
 async function restore() {
-  let result = await chrome.storage.session.get('state');
+  const [result, result2] = await Promise.all([
+    chrome.storage.session.get('state'),
+    chrome.storage.sync.get(['options', 'exclude'])
+  ]);
   if (typeof result.state === 'object' && result.state !== null) {
     // Support Set();
     for (let value of setItems) {
@@ -80,41 +81,11 @@ async function restore() {
       : new Map();
     state = Object.assign(state, result.state);
   }
-  let result2 = await chrome.storage.sync.get(['options', 'exclude']);
   if (typeof result2.options === 'object' && result2.options !== null)
     options = result2.options;
   if (Array.isArray(result2.exclude)) exclude = result2.exclude;
   if (state.activeTab !== null && state.ignoredTabs.has(state.activeTab)) {
     state.activeTab = null;
-  }
-  let probeTab = null;
-  if (state.activeTab === null) {
-    const [activeTab] = await chrome.tabs
-      .query(
-        state.autoPauseWindow !== null
-          ? {active: true, windowId: state.autoPauseWindow}
-          : {active: true, lastFocusedWindow: true}
-      )
-      .catch(() => []);
-    probeTab = activeTab ?? null;
-    if (activeTab && typeof activeTab.id === 'number' && activeTab.id >= 0) {
-      const resolvedId = state.pipOpeners.get(activeTab.id) ?? activeTab.id;
-      if (!state.ignoredTabs.has(resolvedId)) {
-        state.activeTab = resolvedId;
-      }
-    }
-  }
-  if (typeof state.hasTabSharingState === 'boolean') {
-    hasTabSharingState = state.hasTabSharingState;
-  } else {
-    if (!probeTab) {
-      [probeTab] = await chrome.tabs.query({}).catch(() => []);
-    }
-    if (probeTab) {
-      hasTabSharingState =
-        typeof probeTab.sharingState?.microphone === 'boolean';
-      state.hasTabSharingState = hasTabSharingState;
-    }
   }
   resolveInitialization();
   updateBadge();
@@ -153,23 +124,16 @@ chrome.storage.onChanged.addListener(async (result, areaName) => {
       }
       save();
     }
-    if (micChanged) {
-      if (hasProperty(options, 'pauseonmic')) {
-        if (hasTabSharingState) {
-          chrome.tabs.query({}, (tabs) => {
-            for (const tab of tabs) {
-              if (tab.sharingState?.microphone) onMicStart(tab, true);
-            }
-          });
-        }
-      } else if (state.micTabs.size > 0) {
-        for (const id of [...state.micTabs]) onMicStop(id);
-      }
+    if (
+      micChanged &&
+      !hasProperty(options, 'pauseonmic') &&
+      state.micTabs.size > 0
+    ) {
+      for (const id of [...state.micTabs]) onMicStop(id);
     }
     if (micChanged || webAudioChanged) {
       if (
-        (!hasTabSharingState &&
-          !hasProperty(prevOptions, 'pauseonmic') &&
+        (!hasProperty(prevOptions, 'pauseonmic') &&
           hasProperty(options, 'pauseonmic')) ||
         (!hasProperty(prevOptions, 'webaudio') &&
           hasProperty(options, 'webaudio'))
@@ -245,13 +209,6 @@ async function reattachTab(tab) {
     state.activeTab = tabId;
   }
   if (pipTab?.audible) state.audiblePiP.add(tabId);
-  if (
-    hasTabSharingState &&
-    hasProperty(options, 'pauseonmic') &&
-    (tab.sharingState?.microphone || pipTab?.sharingState?.microphone)
-  ) {
-    onMicStart(tab, true);
-  }
   if (!isUrlExcluded(tab.url)) {
     await send(tabId, 'new');
   }
@@ -278,7 +235,7 @@ async function handleExcludeChange(prevExclude) {
     const wasExcluded = isUrlExcluded(tab.url, [], prevExclude);
     if (nowExcluded) {
       releaseTab(tab.id);
-      if (!hasTabSharingState) state.micTabs.delete(tab.id);
+      state.micTabs.delete(tab.id);
       state.media.delete(tab.id);
       state.mutedTabs.delete(tab.id);
       state.backgroundaudio.delete(tab.id);
@@ -665,11 +622,10 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       remove(senderTab.id);
       break;
     case 'micStart':
-      if (hasProperty(options, 'pauseonmic') && !hasTabSharingState)
+      if (hasProperty(options, 'pauseonmic'))
         onMicStart(senderTab, message.userActivation);
       break;
     case 'micStop':
-      if (hasTabSharingState) break;
       if ((await send(senderTab.id, 'hasMic')) === 'true') break;
       onMicStop(senderTab.id);
       break;
@@ -1202,7 +1158,6 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
         }
       }
       if (
-        !hasTabSharingState &&
         state.micTabs.has(openerId) &&
         (await send(openerId, 'hasMic')) !== 'true'
       ) {
@@ -1349,15 +1304,6 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     state.audiblePiP.delete(tabId);
     state.micTabs.delete(tabId);
     return remove(tabId);
-  }
-  if (typeof changeInfo.sharingState?.microphone === 'boolean') {
-    hasTabSharingState = true;
-    state.hasTabSharingState = true;
-    if (changeInfo.sharingState.microphone) {
-      if (hasProperty(options, 'pauseonmic')) onMicStart(tab, true);
-    } else if (!isPiP || !tab.sharingState?.microphone) {
-      onMicStop(tabId);
-    }
   }
   if (hasProperty(changeInfo, 'mutedInfo')) {
     const selfMuted =
@@ -1555,7 +1501,7 @@ function updateContentScripts() {
         world: 'MAIN'
       }
     ];
-    if (hasProperty(options, 'pauseonmic') && !hasTabSharingState) {
+    if (hasProperty(options, 'pauseonmic')) {
       scripts.push({
         id: 'MicrophoneScript',
         js: ['MicrophoneScript.js'],
@@ -1600,7 +1546,7 @@ function updateContentScripts() {
 async function injectOptionalScripts(tab) {
   if (isUrlExcluded(tab.url, unsupportedWindowScripts)) return;
   const files = [];
-  if (hasProperty(options, 'pauseonmic') && !hasTabSharingState) {
+  if (hasProperty(options, 'pauseonmic')) {
     files.push('MicrophoneScript.js');
   }
   if (hasProperty(options, 'webaudio')) files.push('WebAudioScript.js');
@@ -1628,11 +1574,7 @@ async function updateExtensionScripts() {
       async () => {
         if (isUrlExcluded(tab.url, unsupportedScripts)) return;
         await injectOptionalScripts(tab);
-        if (
-          !hasTabSharingState &&
-          hasProperty(options, 'pauseonmic') &&
-          !state.micTabs.has(tab.id)
-        ) {
+        if (hasProperty(options, 'pauseonmic') && !state.micTabs.has(tab.id)) {
           send(tab.id, 'syncMic');
         }
         if (

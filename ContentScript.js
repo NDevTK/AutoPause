@@ -7,7 +7,11 @@ var Elements = new Map();
 
 var MicTracks = new Map();
 
+var PendingMicTracks = new Map();
+
 var hasMic = false;
+
+var disabled = false;
 
 var AudioContexts = new Map();
 
@@ -31,6 +35,7 @@ if (window.opener && window === window.top) {
       if (!isDocumentPiP()) return;
       event.stopImmediatePropagation();
       pipPairController.abort();
+      if (disabled) return;
       const token = messageDataGetter?.call(event);
       if (typeof token === 'string' && token.length === 32) {
         send('documentPiPWindow', token);
@@ -48,6 +53,7 @@ if (window === window.top && window.documentPictureInPicture)
   documentPictureInPicture.addEventListener(
     'enter',
     (event) => {
+      if (disabled) return;
       if (event.isTrusted && event instanceof DocumentPictureInPictureEvent) {
         const token = randomPiPToken();
         send('documentPiPOpener', token);
@@ -84,6 +90,7 @@ if (window === window.top && window.documentPictureInPicture)
           () => {
             // Give the page's pagehide handlers and browser window teardown time to finish; pruneDead() guards the gap.
             setTimeout(() => {
+              if (disabled) return;
               let removed = false;
               Elements.forEach((data, e) => {
                 if (isDeadMedia(e)) {
@@ -110,6 +117,30 @@ if (window === window.top && window.documentPictureInPicture)
   );
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === 'disable') {
+    if (!disabled) {
+      disabled = true;
+      resume(false);
+      Elements.forEach((data) => {
+        try {
+          data.controller?.abort();
+        } catch {}
+      });
+      Elements.clear();
+      hasMic = false;
+      AudioContexts.forEach((data) => {
+        data.active = false;
+      });
+    }
+    return;
+  }
+  if (disabled) {
+    if (message.type !== 'enable') return;
+    disabled = false;
+    sendResponse('true');
+  } else if (message.type === 'enable') {
+    return;
+  }
   // Top-level documentPictureInPicture media is tracked by the opener; subframes inside PiP handle messages normally.
   if (isDocumentPiP()) {
     if (message.type === 'documentPiP') sendResponse('true');
@@ -185,16 +216,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'pauseOther':
       pauseOther(message.body);
       break;
-    case 'new':
+    case 'enable':
+    case 'new': {
       checkShadow(document, false);
       checkDOM(document, false);
       Elements.forEach((data, e) => {
         if (!isPaused(e) && validMedia(e)) onPlay(e);
       });
       notifyRunningWebAudio();
-      syncMic();
-      if (hasMic) send('micStart', '', undefined, false);
+      const prevMic = hasMic;
+      if (PendingMicTracks.size > 0) {
+        for (const [t, win] of PendingMicTracks) {
+          PendingMicTracks.delete(t);
+          verifyMicTrack(t, win, false);
+        }
+      }
+      syncMic(false);
+      if (prevMic && hasMic) send('micStart', '', undefined, false);
       break;
+    }
   }
 });
 
@@ -439,6 +479,7 @@ function addListener(src) {
   src.addEventListener(
     'play',
     function (event) {
+      if (disabled) return;
       if (validMedia(event.srcElement)) {
         addMedia(event.srcElement);
         onPlay(event.srcElement);
@@ -479,9 +520,10 @@ function addMedia(src) {
   src.addEventListener(
     'volumechange',
     async (event) => {
+      if (disabled) return;
       if (validMedia(event.srcElement) && !isPaused(event.srcElement)) {
         if (isMuted(event.srcElement)) await sleep(200);
-        onPlay(event.srcElement);
+        if (!disabled) onPlay(event.srcElement);
       }
     },
     {
@@ -494,6 +536,7 @@ function addMedia(src) {
   src.addEventListener(
     'pause',
     (event) => {
+      if (disabled) return;
       let src = event.srcElement;
       onPause(src, controller);
     },
@@ -507,6 +550,7 @@ function addMedia(src) {
   src.addEventListener(
     'abort',
     (event) => {
+      if (disabled) return;
       onPause(event.srcElement, controller);
     },
     {
@@ -520,6 +564,7 @@ function addMedia(src) {
   src.addEventListener(
     'ratechange',
     function (event) {
+      if (disabled) return;
       if (validMedia(event.srcElement)) {
         let data = Elements.has(event.srcElement)
           ? Elements.get(event.srcElement)
@@ -552,6 +597,7 @@ function onMediaHandoff(event) {
 }
 
 function syncMic(activation) {
+  if (disabled) return;
   for (const [t, win] of MicTracks) {
     if (!isLiveAudioTrack(t, win)) MicTracks.delete(t);
   }
@@ -562,17 +608,11 @@ function syncMic(activation) {
   }
 }
 
-async function onMicHandoff(event) {
-  if (isDocumentPiP()) return;
-  const t = relatedTargetGetter?.call(event);
-  if (!isAudioTrack(t)) return;
-  event.stopImmediatePropagation();
-  const win = event.currentTarget;
+async function verifyMicTrack(t, win, activation) {
   if (!isLiveAudioTrack(t, win) || MicTracks.has(t)) {
     syncMic();
     return;
   }
-  const activation = navigator.userActivation.isActive;
   let deviceId;
   try {
     deviceId = trackGetSettings?.call(t)?.deviceId;
@@ -599,10 +639,29 @@ async function onMicHandoff(event) {
   }
   MicTracks.set(t, win);
   t.addEventListener('ended', () => syncMic(), {once: true, passive: true});
-  syncMic(activation);
+  if (!disabled) syncMic(activation);
+}
+
+function onMicHandoff(event) {
+  if (isDocumentPiP()) return;
+  const t = relatedTargetGetter?.call(event);
+  if (!isAudioTrack(t)) return;
+  event.stopImmediatePropagation();
+  const win = event.currentTarget;
+  if (disabled) {
+    for (const [pt, pw] of PendingMicTracks) {
+      if (!isLiveAudioTrack(pt, pw)) PendingMicTracks.delete(pt);
+    }
+    if (isLiveAudioTrack(t, win) && !MicTracks.has(t)) {
+      PendingMicTracks.set(t, win);
+    }
+    return;
+  }
+  verifyMicTrack(t, win, navigator.userActivation.isActive);
 }
 
 function syncAudioContext(ctx, data, ev) {
+  if (disabled) return;
   const nextState = getAudioCtxState(ctx, data.win);
   if (!nextState || nextState === 'closed') {
     data.controller.abort();
@@ -650,7 +709,7 @@ function onWebAudioHandoff(event) {
     },
     {signal: controller.signal, capture: true}
   );
-  if (st === 'running' && Elements.size === 0) send('webaudio');
+  if (!disabled && st === 'running' && Elements.size === 0) send('webaudio');
 }
 
 function notifyRunningWebAudio() {
@@ -825,6 +884,7 @@ function checkDOM(DOM = document, report = true) {
 }
 
 function send(message, body = '', duration, activation) {
+  if (disabled) return;
   const msg = {
     type: message,
     body: body,
@@ -840,7 +900,7 @@ function send(message, body = '', duration, activation) {
 window.addEventListener(
   'pagehide',
   () => {
-    if (isDocumentPiP()) return;
+    if (disabled || isDocumentPiP()) return;
     if (hasMic) {
       hasMic = false;
       MicTracks.clear();
@@ -863,7 +923,7 @@ function visiblePopup() {
 }
 
 function checkVisibility() {
-  if (isDocumentPiP()) return;
+  if (disabled || isDocumentPiP()) return;
   if (!visiblePopup()) {
     checkShadow();
     send('hidden');

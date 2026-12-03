@@ -344,24 +344,34 @@ function getPermissions() {
 
 getPermissions();
 
-function isValidMatchPattern(domain) {
+function isValidAllowedPattern(domain) {
+  const parsed = parseMatchPattern(domain, isValidPatternPort);
+  return parsed !== null && (parsed.allUrls || parsed.path === '/*');
+}
+
+function isValidExcludePattern(domain) {
   return parseMatchPattern(domain, isValidPatternPort) !== null;
+}
+
+function formatAllowedError(invalidDomains) {
+  const pathOnly = invalidDomains.every(isValidExcludePattern);
+  return pathOnly
+    ? `Allowed sites must use /* path: ${invalidDomains.join(', ')}`
+    : `Invalid match pattern: ${invalidDomains.join(', ')}`;
 }
 
 function permissionUpdate() {
   const rawDomains = userinput.value.trim().split(/\s+/).filter(Boolean);
   const rawExclude = exclude.value.trim().split(/\s+/).filter(Boolean);
   const invalidDomains = [
-    ...new Set(rawDomains.filter((pattern) => !isValidMatchPattern(pattern)))
+    ...new Set(rawDomains.filter((pattern) => !isValidAllowedPattern(pattern)))
   ];
   const invalidExclude = [
-    ...new Set(rawExclude.filter((pattern) => !isValidMatchPattern(pattern)))
+    ...new Set(rawExclude.filter((pattern) => !isValidExcludePattern(pattern)))
   ];
 
   const domainError =
-    invalidDomains.length > 0
-      ? `Invalid match pattern: ${invalidDomains.join(', ')}`
-      : '';
+    invalidDomains.length > 0 ? formatAllowedError(invalidDomains) : '';
   const excludeError =
     invalidExclude.length > 0
       ? `Invalid match pattern: ${invalidExclude.join(', ')}`

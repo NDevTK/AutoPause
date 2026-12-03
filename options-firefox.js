@@ -2,7 +2,7 @@
 /* global browser */
 // Firefox match patterns do not support port numbers (Bugzilla 1362809).
 var matchPatternRegex =
-  /^(https?|file|ftp|\*):\/\/(\*|(\*\.)?(\[[0-9a-fA-F:]+\]|[^*/:]+))\/.*$/;
+  /^(?:(?:https?|ftp|\*):\/\/(?:\*|(?:\*\.)?[^*/:\[\]]+|\[[0-9a-fA-F:]+\])|file:\/\/(?:\*|(?:\*\.)?[^*/:\[\]]+)?)\/.*$/;
 
 function getSiteExclude(url) {
   const hostOrigin = `${url.protocol}//${url.hostname}`;

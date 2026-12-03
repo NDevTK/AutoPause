@@ -85,6 +85,20 @@ async function restore() {
   if (typeof result2.options === 'object' && result2.options !== null)
     options = result2.options;
   if (Array.isArray(result2.exclude)) exclude = result2.exclude;
+  if (state.activeTab === null) {
+    const [activeTab] = await chrome.tabs
+      .query({active: true, lastFocusedWindow: true})
+      .catch(() => []);
+    if (
+      activeTab &&
+      typeof activeTab.id === 'number' &&
+      activeTab.id >= 0 &&
+      (state.autoPauseWindow === null ||
+        state.autoPauseWindow === activeTab.windowId)
+    ) {
+      state.activeTab = state.pipOpeners.get(activeTab.id) ?? activeTab.id;
+    }
+  }
   resolveInitialization();
   updateBadge();
 }
@@ -204,21 +218,12 @@ async function reattachTab(tab) {
   const pipId = getPiPTabId(tabId);
   const pipTab =
     pipId !== null ? await chrome.tabs.get(pipId).catch(() => null) : null;
-  const lastFocused =
-    tab.active || pipTab
-      ? await chrome.windows.getLastFocused().catch(() => null)
-      : null;
   if (
     state.ignoredTabs.has(tabId) ||
     (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
   )
     return;
-  if (
-    (tab.active &&
-      (lastFocused?.id === tab.windowId ||
-        state.autoPauseWindow === tab.windowId)) ||
-    (pipTab && lastFocused?.id === pipTab.windowId)
-  ) {
+  if (tab.active && state.autoPauseWindow === tab.windowId) {
     state.activeTab = tabId;
   }
   if (pipTab?.audible) state.audiblePiP.add(tabId);
@@ -351,7 +356,7 @@ async function setAutoPauseWindowId(
         if (state.activeTab === tab.id) state.activeTab = null;
         remove(tab.id);
       } else {
-        if (tab.active && !state.ignoredTabs.has(tab.id)) {
+        if (tab.active) {
           windowActiveTabId = tab.id;
         }
         if (prevWindowId !== null && tab.windowId !== prevWindowId) {
@@ -362,8 +367,16 @@ async function setAutoPauseWindowId(
       toReattach.push(tab);
     }
   }
-  if (state.autoPauseWindow !== null && state.activeTab === null) {
-    state.activeTab = windowActiveTabId;
+  if (state.autoPauseWindow !== null) {
+    if (state.activeTab === null) state.activeTab = windowActiveTabId;
+  } else {
+    const [activeTab] = await chrome.tabs
+      .query({active: true, lastFocusedWindow: true})
+      .catch(() => []);
+    if (seq !== windowLimitSeq) return;
+    if (activeTab && typeof activeTab.id === 'number' && activeTab.id >= 0) {
+      state.activeTab = state.pipOpeners.get(activeTab.id) ?? activeTab.id;
+    }
   }
   for (const tab of toReattach) {
     await reattachTab(tab);
@@ -632,6 +645,7 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
 
 chrome.tabs.onReplaced.addListener(async (newId, oldId) => {
   await initializationCompletePromise;
+  if (state.activeTab === oldId) state.activeTab = newId;
   if (state.ignoredTabs.has(oldId)) {
     state.ignoredTabs.add(newId);
     state.ignoredTabs.delete(oldId);
@@ -735,9 +749,6 @@ let tabChangeApplied = 0;
 
 async function tabChange(tab) {
   const mappedOpenerId = state.pipOpeners.get(tab.id);
-  const targetId = mappedOpenerId ?? tab.id;
-  if (state.ignoredTabs.has(targetId)) return;
-
   if (
     mappedOpenerId === undefined &&
     state.autoPauseWindow !== null &&
@@ -780,6 +791,7 @@ async function tabChange(tab) {
   state.activeTab = tab.id;
   save();
 
+  if (state.ignoredTabs.has(tab.id)) return;
   if (hasProperty(options, 'ignoretabchange')) return;
 
   if (hasProperty(options, 'pauseoninactive')) {
@@ -901,8 +913,14 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
 });
 
 // Handle keyboard shortcuts.
-async function runCommand(command) {
+async function runCommand(command, tab) {
   await initializationCompletePromise;
+  const fallbackTabId =
+    typeof tab?.id === 'number' &&
+    tab.id >= 0 &&
+    (state.autoPauseWindow === null || state.autoPauseWindow === tab.windowId)
+      ? (state.pipOpeners.get(tab.id) ?? tab.id)
+      : null;
   // Security: Websites might trick the user into running commands.
   switch (command) {
     case 'gotoaudible':
@@ -953,14 +971,18 @@ async function runCommand(command) {
     case 'pauseoninactive':
       toggleOption('pauseoninactive');
       break;
-    case 'backgroundaudio':
-      if (state.activeTab === null) break;
-      setBackgroundAudioTab(state.activeTab);
+    case 'backgroundaudio': {
+      const targetId = state.activeTab ?? fallbackTabId;
+      if (targetId === null) break;
+      setBackgroundAudioTab(targetId);
       break;
-    case 'ignoretab':
-      if (state.activeTab === null) break;
-      setIgnoredTab(state.activeTab);
+    }
+    case 'ignoretab': {
+      const targetId = state.activeTab ?? fallbackTabId;
+      if (targetId === null) break;
+      setIgnoredTab(targetId);
       break;
+    }
     case 'previoustab':
       if (state.locked || state.manualPaused) break;
       state.lastPlaying = null;
@@ -1069,6 +1091,7 @@ chrome.tabs.onActivated.addListener(async (info) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await initializationCompletePromise;
+  if (state.activeTab === tabId) state.activeTab = null;
   const openerId = state.pipOpeners.get(tabId);
   if (openerId !== undefined) {
     state.pipOpeners.delete(tabId);
@@ -1393,62 +1416,94 @@ function toggleOption(o) {
   });
 }
 
-function matchPatternToRegExp(pattern) {
-  if (pattern === '<all_urls>') {
-    return /^(https?|file|ftp):\/\/.*/;
+function matchGlob(text, pattern) {
+  if (pattern === '/*') return text.startsWith('/');
+  let ti = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && pattern[pi] === text[ti]) {
+      ti++;
+      pi++;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi++;
+      matchIdx = ti;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      ti = ++matchIdx;
+    } else {
+      return false;
+    }
   }
-  const match = /^(.*):\/\/([^/]*)(\/.*)$/.exec(pattern);
+  while (pi < pattern.length && pattern[pi] === '*') pi++;
+  return pi === pattern.length;
+}
+
+function matchesPattern(pattern, parsed) {
+  const urlScheme = parsed.protocol.slice(0, -1);
+  if (pattern === '<all_urls>') {
+    return (
+      urlScheme === 'http' ||
+      urlScheme === 'https' ||
+      urlScheme === 'file' ||
+      urlScheme === 'ftp'
+    );
+  }
+  const match = /^(https?|file|ftp|\*):\/\/([^/]*)(\/.*)$/.exec(pattern);
   if (!match || (match[2] === '' && match[1] !== 'file')) {
     console.error('Invalid pattern:', pattern);
-    return /^(?!)/; // Matches nothing
+    return false;
   }
   const [, scheme, host, path] = match;
-  const specialChars = /[\\[\]\(\)\{\}\^\$\+\.\?]/g;
-  let re = '^';
   if (scheme === '*') {
-    re += '(https?|ftp)';
-  } else {
-    re += scheme.replace(specialChars, '\\$&');
+    if (urlScheme !== 'http' && urlScheme !== 'https') return false;
+  } else if (urlScheme !== scheme) {
+    return false;
   }
-  re += ':\\/\\/';
-  if (host === '*') {
-    re += '[^/]+';
-  } else if (host !== '') {
+  if (host !== '' && host !== '*') {
     const portMatch = /^(\[[0-9a-fA-F:]+\]|[^:]+):(\*|\d+)$/.exec(host);
-    const hostname = portMatch ? portMatch[1] : host;
-    const port = portMatch ? portMatch[2] : null;
-    if (hostname.startsWith('*.')) {
-      re += '([^/]+\\.)?';
-      re += hostname.substring(2).replace(specialChars, '\\$&');
-    } else {
-      re += hostname.replace(specialChars, '\\$&');
+    const patternHost = (portMatch ? portMatch[1] : host).toLowerCase();
+    const patternPort = portMatch ? portMatch[2] : null;
+    if (patternHost !== '*') {
+      if (patternHost.startsWith('*.')) {
+        const baseHost = patternHost.slice(2);
+        if (
+          parsed.hostname !== baseHost &&
+          !parsed.hostname.endsWith('.' + baseHost)
+        ) {
+          return false;
+        }
+      } else if (parsed.hostname !== patternHost) {
+        return false;
+      }
     }
-    if (port === null || port === '*') {
-      re += '(:\\d+)?';
-    } else if (
-      (scheme === 'http' && port === '80') ||
-      (scheme === 'https' && port === '443')
-    ) {
-      re += '(:' + port + ')?';
-    } else {
-      re += ':' + port;
+    if (patternPort !== null && patternPort !== '*') {
+      const effectivePort =
+        parsed.port ||
+        (urlScheme === 'http'
+          ? '80'
+          : urlScheme === 'https'
+            ? '443'
+            : urlScheme === 'ftp'
+              ? '21'
+              : '');
+      if (effectivePort !== patternPort) return false;
     }
   }
-  re += path.replace(specialChars, '\\$&').replace(/\*/g, '.*');
-  re += '$';
-  return new RegExp(re);
+  return matchGlob(parsed.pathname + parsed.search, path);
 }
 
 function isUrlExcluded(url, extra = [], list = exclude) {
   if (typeof url !== 'string' || url.length === 0) return false;
-  return list.concat(extra).some((pattern) => {
-    try {
-      return matchPatternToRegExp(pattern).test(url);
-    } catch (e) {
-      console.error('Error matching pattern:', pattern, e);
-      return false;
-    }
-  });
+  if (list.length === 0 && extra.length === 0) return false;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return list.concat(extra).some((pattern) => matchesPattern(pattern, parsed));
 }
 
 let scriptUpdateQueue = Promise.resolve();
@@ -1457,8 +1512,12 @@ function updateContentScripts() {
   const run = scriptUpdateQueue.then(async () => {
     await initializationCompletePromise;
     const p = await chrome.permissions.getAll();
-    await chrome.scripting.unregisterContentScripts();
-    if (p.origins.length < 1) return;
+    if (p.origins.length < 1) {
+      await chrome.scripting.unregisterContentScripts();
+      return;
+    }
+    const registered = await chrome.scripting.getRegisteredContentScripts();
+    const existingIds = new Set(registered.map((s) => s.id));
     const mainExclude = exclude
       .concat(unsupportedScripts)
       .concat(unsupportedWindowScripts);
@@ -1507,7 +1566,19 @@ function updateContentScripts() {
         world: 'MAIN'
       });
     }
-    await chrome.scripting.registerContentScripts(scripts);
+    const desiredIds = new Set(scripts.map((s) => s.id));
+    const toUpdate = scripts.filter((s) => existingIds.has(s.id));
+    const toRegister = scripts.filter((s) => !existingIds.has(s.id));
+    const toRemove = [...existingIds].filter((id) => !desiredIds.has(id));
+    if (toUpdate.length > 0) {
+      await chrome.scripting.updateContentScripts(toUpdate);
+    }
+    if (toRegister.length > 0) {
+      await chrome.scripting.registerContentScripts(toRegister);
+    }
+    if (toRemove.length > 0) {
+      await chrome.scripting.unregisterContentScripts({ids: toRemove});
+    }
   });
   scriptUpdateQueue = run.catch(() => {});
   return run;

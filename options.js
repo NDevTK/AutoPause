@@ -333,22 +333,22 @@ autoComplete(userinput);
 autoComplete(exclude);
 
 function isValidMatchPattern(domain) {
-  return (
-    domain === '<all_urls>' ||
-    /^file:\/\/\/.*$/.test(domain) ||
-    matchPatternRegex.test(domain)
-  );
+  return domain === '<all_urls>' || matchPatternRegex.test(domain);
 }
 
 function permissionUpdate() {
-  const domains = userinput.value.split(' ').filter(isValidMatchPattern);
+  const domains = [
+    ...new Set(userinput.value.trim().split(/\s+/).filter(isValidMatchPattern))
+  ];
 
   const add = domains.filter((domain) => !permissions.includes(domain));
   const remove = permissions.filter(
     (permission) => !domains.includes(permission)
   );
 
-  const newExclude = exclude.value.split(' ').filter(isValidMatchPattern);
+  const newExclude = [
+    ...new Set(exclude.value.trim().split(/\s+/).filter(isValidMatchPattern))
+  ];
   excludeList = newExclude;
   chrome.storage.sync.set({exclude: newExclude});
   exclude.value = newExclude.join(' ');
@@ -374,5 +374,8 @@ function permissionUpdate() {
         getPermissions();
       }
     );
+  }
+  if (add.length === 0 && remove.length === 0) {
+    userinput.value = permissions.join(' ');
   }
 }

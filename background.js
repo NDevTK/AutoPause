@@ -219,48 +219,52 @@ async function reattachTab(tab, sendNew = true) {
 async function disableTab(tab) {
   if (!tab.id || state.pipOpeners.has(tab.id)) return;
   const hadMutedMedia = state.mutedMedia.delete(tab.id);
-  if (hasProperty(options, 'muteonpause') && hadMutedMedia) {
+  const unmutedSelf = hasProperty(options, 'muteonpause') && hadMutedMedia;
+  if (unmutedSelf) {
     setTabMuted(tab.id, false);
   }
   send(tab.id, 'disable');
+  const wasControlled =
+    state.media.has(tab.id) ||
+    state.micTabs.has(tab.id) ||
+    hadMutedMedia ||
+    state.mutedTabs.has(tab.id);
   state.micTabs.delete(tab.id);
-  state.media.delete(tab.id);
-  state.mutedTabs.delete(tab.id);
-  state.backgroundaudio.delete(tab.id);
-  state.legacyMedia.delete(tab.id);
-  lastResumed.delete(tab.id);
-  if (state.lastToggled === tab.id) state.lastToggled = null;
-  if (pendingWebAudio.has(tab.id)) {
-    clearTimeout(pendingWebAudio.get(tab.id));
-    pendingWebAudio.delete(tab.id);
-  }
+  clearTabMediaState(tab.id);
+  const inTrackedWindow =
+    state.autoPauseWindow === null || state.autoPauseWindow === tab.windowId;
+  const isMuted = Boolean(tab.mutedInfo?.muted && !unmutedSelf);
   const pipId = getPiPTabId(tab.id);
   const pipTab =
     pipId !== null ? await chrome.tabs.get(pipId).catch(() => null) : null;
   const audible = Boolean(
-    tab.audible || pipTab?.audible || state.audiblePiP.has(tab.id)
+    !isMuted && (tab.audible || pipTab?.audible || state.audiblePiP.has(tab.id))
   );
-  if (!state.ignoredTabs.has(tab.id) && audible) {
+  if (inTrackedWindow && !state.ignoredTabs.has(tab.id) && audible) {
     state.otherTabs.add(tab.id);
-    if (hasProperty(options, 'ignoreother')) onPause(tab.id);
+    if (hasProperty(options, 'ignoreother')) {
+      onPause(tab.id);
+    } else if (wasControlled && state.mediaPlaying !== tab.id) {
+      onPlay(tab);
+    }
   } else {
     state.otherTabs.delete(tab.id);
     onPause(tab.id);
   }
 }
 
-async function handleExcludeChange(prevExclude) {
-  await initializationCompletePromise;
-  if (prevExclude.some((p) => !exclude.includes(p))) {
-    await updateExtensionScripts();
-  } else {
-    await updateContentScripts();
-  }
-  const excludedTabs = await queryMatchingTabs(exclude);
-  for (const tab of excludedTabs) {
-    await disableTab(tab);
-  }
-  save();
+function handleExcludeChange(prevExclude) {
+  return queueScriptSync(async () => {
+    await initializationCompletePromise;
+    if (prevExclude.some((p) => !exclude.includes(p))) {
+      await syncExtensionScripts();
+    } else {
+      await updateContentScripts();
+    }
+    const excludedTabs = await queryMatchingTabs(exclude);
+    await Promise.all(excludedTabs.map((tab) => disableTab(tab)));
+    save();
+  });
 }
 
 function setBackgroundAudioTab(
@@ -1167,22 +1171,26 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   }, 200);
 });
 
-function remove(tabId) {
+function clearTabMediaState(tabId) {
   state.media.delete(tabId);
   state.mutedMedia.delete(tabId);
-  state.otherTabs.delete(tabId);
   state.backgroundaudio.delete(tabId);
   state.mutedTabs.delete(tabId);
   state.legacyMedia.delete(tabId);
   lastResumed.delete(tabId);
   if (state.lastToggled === tabId) state.lastToggled = null;
-  if (pendingAudible.has(tabId)) {
-    clearTimeout(pendingAudible.get(tabId));
-    pendingAudible.delete(tabId);
-  }
   if (pendingWebAudio.has(tabId)) {
     clearTimeout(pendingWebAudio.get(tabId));
     pendingWebAudio.delete(tabId);
+  }
+}
+
+function remove(tabId) {
+  clearTabMediaState(tabId);
+  state.otherTabs.delete(tabId);
+  if (pendingAudible.has(tabId)) {
+    clearTimeout(pendingAudible.get(tabId));
+    pendingAudible.delete(tabId);
   }
   onPause(tabId);
 }
@@ -1203,6 +1211,7 @@ async function applyAudibleChange(tab, audible, isPiP = false) {
     if (!state.media.has(tabId)) {
       // Allow the media to check its shadow DOM and WebAudio.
       send(tabId, 'audible', hasProperty(options, 'webaudio'));
+      if (tab.mutedInfo?.muted && !state.audiblePiP.has(tabId)) return;
       state.otherTabs.add(tabId);
       if (
         !isPiP &&
@@ -1549,7 +1558,45 @@ async function injectOptionalScripts(tab) {
     .catch(() => {});
 }
 
-async function updateExtensionScripts() {
+let scriptSyncQueue = Promise.resolve();
+
+function queueScriptSync(fn) {
+  const run = scriptSyncQueue.then(fn);
+  scriptSyncQueue = run.catch((err) => console.error(err));
+  return run;
+}
+
+async function injectTabScripts(tab, unsupportedWindowIds) {
+  const results = await chrome.scripting
+    .executeScript({
+      target: {
+        tabId: tab.id,
+        allFrames: true
+      },
+      files: ['ContentScript.js'],
+      injectImmediately: true
+    })
+    .catch(() => []);
+  const injectedNewFrame =
+    Array.isArray(results) && results.some((r) => r?.result === true);
+  if (!unsupportedWindowIds.has(tab.id)) {
+    await chrome.scripting
+      .executeScript({
+        target: {
+          tabId: tab.id,
+          allFrames: true
+        },
+        files: ['WindowScript.js'],
+        world: 'MAIN',
+        injectImmediately: true
+      })
+      .catch(() => {});
+    await injectOptionalScripts(tab);
+  }
+  return injectedNewFrame;
+}
+
+async function syncExtensionScripts(injectSubframes = false) {
   await initializationCompletePromise;
   const origins = await updateContentScripts();
   if (origins.length === 0) return;
@@ -1560,6 +1607,8 @@ async function updateExtensionScripts() {
   ]);
   const excludedIds = new Set(excludedTabs.map((t) => t.id));
   const unsupportedWindowIds = new Set(unsupportedWindowTabs.map((t) => t.id));
+  const canInjectAllFrames =
+    injectSubframes && exclude.length === 0 && unsupportedScripts.length === 0;
   await Promise.all(
     tabs.map(async (tab) => {
       if (
@@ -1571,7 +1620,16 @@ async function updateExtensionScripts() {
         return;
       try {
         await chrome.tabs.sendMessage(tab.id, {type: 'hi ya!'});
-        if (!unsupportedWindowIds.has(tab.id)) {
+        if (canInjectAllFrames) {
+          const injectedNewFrame = await injectTabScripts(
+            tab,
+            unsupportedWindowIds
+          );
+          if (injectedNewFrame) {
+            await reattachTab(tab);
+            return;
+          }
+        } else if (!unsupportedWindowIds.has(tab.id)) {
           await injectOptionalScripts(tab);
         }
         const reenabled = await send(tab.id, 'enable');
@@ -1590,44 +1648,29 @@ async function updateExtensionScripts() {
           send(tab.id, 'audible', true);
         }
       } catch {
-        await chrome.scripting
-          .executeScript({
-            target: {
-              tabId: tab.id,
-              allFrames: true
-            },
-            files: ['ContentScript.js'],
-            injectImmediately: true
-          })
-          .catch(() => {});
-        if (!unsupportedWindowIds.has(tab.id)) {
-          await chrome.scripting
-            .executeScript({
-              target: {
-                tabId: tab.id,
-                allFrames: true
-              },
-              files: ['WindowScript.js'],
-              world: 'MAIN',
-              injectImmediately: true
-            })
-            .catch(() => {});
-          await injectOptionalScripts(tab);
-        }
+        await injectTabScripts(tab, unsupportedWindowIds);
         await reattachTab(tab);
       }
     })
   );
 }
 
-async function handlePermissionsRemoved() {
-  await initializationCompletePromise;
-  await updateContentScripts();
-  const tabs = await chrome.tabs.query({});
-  for (const tab of tabs) {
-    if (!tab.url) await disableTab(tab);
-  }
-  save();
+function updateExtensionScripts(added) {
+  return queueScriptSync(() =>
+    syncExtensionScripts(Boolean(added?.origins?.length))
+  );
+}
+
+function handlePermissionsRemoved() {
+  return queueScriptSync(async () => {
+    await initializationCompletePromise;
+    await updateContentScripts();
+    const tabs = await chrome.tabs.query({});
+    await Promise.all(
+      tabs.filter((tab) => !tab.url).map((tab) => disableTab(tab))
+    );
+    save();
+  });
 }
 
 async function checkIdle(userState) {

@@ -400,16 +400,20 @@ function permissionUpdate() {
   );
 
   const newExclude = [...new Set(rawExclude)];
+  const excludeChanged =
+    newExclude.length !== excludeList.length ||
+    newExclude.some((pattern, index) => pattern !== excludeList[index]);
   excludeList = newExclude;
-  chrome.storage.sync.set({exclude: newExclude});
+  if (excludeChanged) {
+    chrome.storage.sync.set({exclude: newExclude});
+  }
   setSiteInputValue(exclude, newExclude);
   syncSiteExcludeCheckbox();
 
-  // Security: Maybe discourage the usage of <all_urls>
-  if (add.length > 0) {
-    chrome.permissions.request(
+  if (remove.length > 0) {
+    chrome.permissions.remove(
       {
-        origins: add
+        origins: remove
       },
       () => {
         void chrome.runtime.lastError;
@@ -417,10 +421,11 @@ function permissionUpdate() {
       }
     );
   }
-  if (remove.length > 0) {
-    chrome.permissions.remove(
+  // Security: Maybe discourage the usage of <all_urls>
+  if (add.length > 0) {
+    chrome.permissions.request(
       {
-        origins: remove
+        origins: add
       },
       () => {
         void chrome.runtime.lastError;

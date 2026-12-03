@@ -344,8 +344,20 @@ function autoComplete(e) {
 autoComplete(userinput);
 autoComplete(exclude);
 
-function isValidMatchPattern(domain) {
+function isValidAllowedPattern(domain) {
+  const parsed = parseMatchPattern(domain, isValidPatternPort);
+  return parsed !== null && (parsed.allUrls || parsed.path === '/*');
+}
+
+function isValidExcludePattern(domain) {
   return parseMatchPattern(domain, isValidPatternPort) !== null;
+}
+
+function formatAllowedError(invalidDomains) {
+  const pathOnly = invalidDomains.every(isValidExcludePattern);
+  return pathOnly
+    ? `Allowed sites must use /* path: ${invalidDomains.join(', ')}`
+    : `Invalid match pattern: ${invalidDomains.join(', ')}`;
 }
 
 function permissionUpdate() {
@@ -356,30 +368,30 @@ function permissionUpdate() {
     ? exclude.value.trim().split(/\s+/)
     : [];
   const invalidDomains = [
-    ...new Set(rawDomains.filter((pattern) => !isValidMatchPattern(pattern)))
+    ...new Set(rawDomains.filter((pattern) => !isValidAllowedPattern(pattern)))
   ];
   const invalidExclude = [
-    ...new Set(rawExclude.filter((pattern) => !isValidMatchPattern(pattern)))
+    ...new Set(rawExclude.filter((pattern) => !isValidExcludePattern(pattern)))
   ];
 
-  userinput.setCustomValidity(
-    invalidDomains.length > 0
-      ? `Invalid match pattern: ${invalidDomains.join(', ')}`
-      : ''
-  );
-  exclude.setCustomValidity(
+  const domainError =
+    invalidDomains.length > 0 ? formatAllowedError(invalidDomains) : '';
+  const excludeError =
     invalidExclude.length > 0
       ? `Invalid match pattern: ${invalidExclude.join(', ')}`
-      : ''
-  );
+      : '';
 
-  if (invalidDomains.length > 0 || invalidExclude.length > 0) {
-    const allInvalid = [...new Set([...invalidDomains, ...invalidExclude])];
+  userinput.setCustomValidity(domainError);
+  exclude.setCustomValidity(excludeError);
+
+  if (domainError || excludeError) {
     if (permissionError) {
-      permissionError.textContent = `Invalid match pattern: ${allInvalid.join(', ')}`;
+      permissionError.textContent = [domainError, excludeError]
+        .filter(Boolean)
+        .join(' ');
       permissionError.hidden = false;
     }
-    (invalidDomains.length > 0 ? userinput : exclude).reportValidity();
+    (domainError ? userinput : exclude).reportValidity();
     return;
   }
 

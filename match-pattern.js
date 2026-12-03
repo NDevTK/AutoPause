@@ -18,7 +18,7 @@ function canonicalizePatternHost(host) {
   }
 }
 
-function defaultValidPatternPort(scheme, port) {
+export function isValidPatternPort(scheme, port) {
   if (port === '*') return scheme !== 'file';
   return (
     (scheme === 'http' || scheme === 'https' || scheme === 'ftp') &&
@@ -27,10 +27,7 @@ function defaultValidPatternPort(scheme, port) {
   );
 }
 
-export function parseMatchPattern(
-  pattern,
-  validatePort = defaultValidPatternPort
-) {
+export function parseMatchPattern(pattern, validatePort = isValidPatternPort) {
   if (typeof pattern !== 'string' || pattern.length === 0) return null;
   if (pattern === '<all_urls>') {
     return {allUrls: true};

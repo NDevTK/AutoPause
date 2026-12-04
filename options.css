@@ -110,16 +110,11 @@ body {
 }
 
 body {
-  padding: 12px;
-  max-width: 44rem;
+  width: 36rem;
+  padding: 10px;
+  max-width: 100%;
   margin: 0 auto;
   box-sizing: border-box;
-}
-
-html.popup body {
-  width: 36rem;
-  max-width: 100%;
-  padding: 10px;
 }
 
 .card {

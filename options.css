@@ -624,6 +624,13 @@ html.ready .option-row input[type='checkbox']::after {
   margin: 4px 0;
 }
 
+#requestaccess {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 button {
   padding: 6px 12px;
   border-radius: 6px;

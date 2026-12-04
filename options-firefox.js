@@ -4,12 +4,14 @@ export function isValidPatternPort() {
   return false;
 }
 
-export function getSiteExclude(url) {
+export function getSitePermission(url) {
   const hostOrigin = `${url.protocol}//${url.hostname}`;
   const display = url.protocol === 'https:' ? url.hostname : hostOrigin;
+  const portSuffix = url.port ? ' (all ports)' : '';
   return {
     pattern: `${hostOrigin}/*`,
-    label: url.port ? `Exclude ${display} (all ports)` : `Exclude ${display}`
+    allowLabel: `Allow ${display}${portSuffix}`,
+    excludeLabel: `Exclude ${display}${portSuffix}`
   };
 }
 

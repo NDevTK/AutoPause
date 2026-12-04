@@ -4,7 +4,7 @@ import {
   normalizeMatchPattern,
   suggestOriginPattern
 } from './match-pattern.js';
-import {getSiteExclude, isValidPatternPort} from './options-browser.js';
+import {getSitePermission, isValidPatternPort} from './options-browser.js';
 var permissions = [];
 var options = {};
 
@@ -75,8 +75,8 @@ var audibleTabs = [];
 var currentSitePattern = null;
 var currentSiteHost = null;
 var currentSiteUrl = null;
+var currentSiteIsFile = false;
 var currentTab = null;
-var canRequestAccess = false;
 var permissionsTouchedByUser = false;
 var syncHydrated = false;
 var sessionHydrated = false;
@@ -412,6 +412,7 @@ function renderAllowedChips(focusIndex = null) {
   renderPresetDatalist(allowedPresets, permissions);
   syncPermissionsSummary();
   syncRequestAccessVisibility();
+  syncTabContext();
   restoreChipFocus(allowedChips, userinput, focusIndex);
 }
 
@@ -610,6 +611,11 @@ allowAllBtn.addEventListener('click', () => {
   requestAllowedOrigins(['<all_urls>'], false);
 });
 
+document.getElementById('requestaccess')?.addEventListener('click', () => {
+  if (!currentSitePattern) return;
+  requestAllowedOrigins([currentSitePattern], false);
+});
+
 document.getElementById('focusallowed')?.addEventListener('click', () => {
   permissionsTouchedByUser = true;
   if (permissionsSection) permissionsSection.open = true;
@@ -643,13 +649,20 @@ function syncSiteExcludeCheckbox() {
 }
 
 function hasBroaderPermissionForUrl(url, exactPattern) {
+  const urlHost = url.hostname.replace(/\.+$/, '');
   for (const perm of permissions) {
     if (perm === exactPattern) continue;
     if (perm === '<all_urls>') return true;
     const schemeSep = perm.indexOf('://');
     if (schemeSep === -1 || !perm.endsWith('/*')) continue;
-    const scheme = perm.slice(0, schemeSep);
-    if (scheme !== '*' && `${scheme}:` !== url.protocol) continue;
+    const scheme = perm.slice(0, schemeSep).toLowerCase();
+    if (
+      scheme === '*'
+        ? url.protocol !== 'http:' && url.protocol !== 'https:'
+        : `${scheme}:` !== url.protocol
+    ) {
+      continue;
+    }
     const authority = perm.slice(schemeSep + 3, -2);
     let rawHost = authority;
     let port = null;
@@ -672,17 +685,42 @@ function hasBroaderPermissionForUrl(url, exactPattern) {
         url.port || (url.protocol === 'https:' ? '443' : '80');
       if (port !== effectivePort) continue;
     }
-    if (rawHost === '*') return true;
-    if (rawHost.startsWith('*.')) {
-      const base = rawHost.slice(2);
-      if (url.hostname === base || url.hostname.endsWith(`.${base}`)) {
+    const normHost = rawHost.toLowerCase();
+    if (normHost === '*') return true;
+    if (normHost.startsWith('*.')) {
+      const base = normHost.slice(2);
+      if (urlHost === base || urlHost.endsWith(`.${base}`)) {
         return true;
       }
-    } else if (rawHost === url.hostname) {
+    } else if (normHost === urlHost) {
       return true;
     }
   }
   return false;
+}
+
+function getCurrentSiteAccess() {
+  if (currentSiteIsFile) {
+    const hasExactPerm = permissions.includes('file:///*');
+    const coveredByBroader = permissions.includes('<all_urls>');
+    return {
+      hasExactPerm,
+      coveredByBroader,
+      hasHostAccess: hasExactPerm || coveredByBroader
+    };
+  }
+  const hasExactPerm = Boolean(
+    currentSitePattern && permissions.includes(currentSitePattern)
+  );
+  const coveredByBroader = Boolean(
+    currentSiteUrl &&
+    hasBroaderPermissionForUrl(currentSiteUrl, currentSitePattern)
+  );
+  return {
+    hasExactPerm,
+    coveredByBroader,
+    hasHostAccess: hasExactPerm || coveredByBroader
+  };
 }
 
 function syncRequestAccessVisibility() {
@@ -693,25 +731,28 @@ function syncRequestAccessVisibility() {
   const tabActions = document.getElementById('tabactions');
   const noPermMode = hasProperty(options, 'nopermission');
   const hasAllUrls = permissions.includes('<all_urls>');
-  const showRequest = Boolean(currentTab && canRequestAccess && !noPermMode);
-  const showFocusAllowed = Boolean(
+  const {hasExactPerm, coveredByBroader, hasHostAccess} =
+    getCurrentSiteAccess();
+  const showRequest = Boolean(
+    permissionsHydrated &&
     currentTab &&
-    !currentSiteHost &&
-    !canRequestAccess &&
+    currentSitePattern &&
+    !hasHostAccess &&
+    !noPermMode
+  );
+  const showFocusAllowed = Boolean(
+    permissionsHydrated &&
+    currentTab &&
+    !hasHostAccess &&
+    !showRequest &&
     !noPermMode &&
     !hasAllUrls
   );
   const isExcluded = Boolean(
     currentSitePattern && excludeList.includes(currentSitePattern)
   );
-  const hasExactPerm = Boolean(
-    currentSitePattern && permissions.includes(currentSitePattern)
-  );
-  const coveredByBroader = Boolean(
-    currentSiteUrl &&
-    hasBroaderPermissionForUrl(currentSiteUrl, currentSitePattern)
-  );
   const canRevokeDirectly = Boolean(
+    permissionsHydrated &&
     currentTab &&
     currentSitePattern &&
     !noPermMode &&
@@ -721,9 +762,10 @@ function syncRequestAccessVisibility() {
   );
   const showRevoke = canRevokeDirectly;
   const showSiteExclude = Boolean(
+    permissionsHydrated &&
     currentTab &&
     currentSitePattern &&
-    (isExcluded || (!canRevokeDirectly && !noPermMode))
+    (isExcluded || (hasHostAccess && !canRevokeDirectly && !noPermMode))
   );
 
   if (requestAccess) requestAccess.hidden = !showRequest;
@@ -778,8 +820,16 @@ function syncTabContext() {
     setTabStatus('Tab ignored', 'status-warn');
   } else if (hasProperty(options, 'nopermission')) {
     setTabStatus('No-permission mode', 'status-muted');
+  } else if (!permissionsHydrated) {
+    setTabStatus('', '');
   } else if (currentSiteHost) {
-    if (currentSitePattern && excludeList.includes(currentSitePattern)) {
+    const {hasHostAccess} = getCurrentSiteAccess();
+    const isExcluded = currentSiteIsFile
+      ? excludeList.includes('file:///*')
+      : Boolean(currentSitePattern && excludeList.includes(currentSitePattern));
+    if (!hasHostAccess) {
+      setTabStatus(`Not allowed on ${currentSiteHost}`, 'status-muted');
+    } else if (isExcluded) {
       setTabStatus(`Excluded on ${currentSiteHost}`, 'status-warn');
     } else {
       setTabStatus(`Allowed on ${currentSiteHost}`, 'status-ok');
@@ -872,7 +922,7 @@ function refreshCurrentTab() {
       currentSitePattern = null;
       currentSiteHost = null;
       currentSiteUrl = null;
-      canRequestAccess = false;
+      currentSiteIsFile = false;
       refreshAudibleTabs();
       syncRequestAccessVisibility();
       syncTabContext();
@@ -911,7 +961,7 @@ function refreshCurrentTab() {
     currentSitePattern = null;
     currentSiteHost = null;
     currentSiteUrl = null;
-    canRequestAccess = false;
+    currentSiteIsFile = false;
 
     if (typeof tab.url === 'string' && /^https?:\/\//.test(tab.url)) {
       let url = null;
@@ -919,48 +969,38 @@ function refreshCurrentTab() {
         url = new URL(tab.url);
       } catch {}
       if (url) {
-        currentSiteUrl = url;
-        const siteExcludeInfo = getSiteExclude(url);
-        currentSitePattern =
-          normalizeSitePattern(siteExcludeInfo.pattern) ??
-          siteExcludeInfo.pattern;
-        currentSiteHost = url.hostname;
-        const siteExcludeLabel = document.getElementById('siteexcludelabel');
-        const siteExclude = document.getElementById('siteexclude');
-        siteExcludeLabel.textContent = siteExcludeInfo.label;
-        syncSiteExcludeCheckbox();
-        siteExclude.onclick = () => {
-          if (siteExclude.checked) {
-            if (!excludeList.includes(currentSitePattern)) {
-              excludeList = excludeList.concat(currentSitePattern);
-            }
-          } else {
-            excludeList = excludeList.filter((p) => p !== currentSitePattern);
+        const siteInfo = getSitePermission(url);
+        const normalizedPattern = normalizeSitePattern(siteInfo.pattern);
+        if (normalizedPattern !== null) {
+          currentSiteUrl = url;
+          currentSitePattern = normalizedPattern;
+          currentSiteHost = url.hostname.replace(/\.+$/, '') || url.hostname;
+          const requestAccess = document.getElementById('requestaccess');
+          if (requestAccess) {
+            requestAccess.textContent = siteInfo.allowLabel;
+            requestAccess.title = siteInfo.allowLabel;
           }
-          renderExcludeChips();
-          syncTabContext();
-          chrome.storage.sync.set({exclude: excludeList});
-        };
+          const siteExcludeLabel = document.getElementById('siteexcludelabel');
+          const siteExclude = document.getElementById('siteexclude');
+          siteExcludeLabel.textContent = siteInfo.excludeLabel;
+          syncSiteExcludeCheckbox();
+          siteExclude.onclick = () => {
+            if (siteExclude.checked) {
+              if (!excludeList.includes(currentSitePattern)) {
+                excludeList = excludeList.concat(currentSitePattern);
+              }
+            } else {
+              excludeList = excludeList.filter((p) => p !== currentSitePattern);
+            }
+            renderExcludeChips();
+            syncTabContext();
+            chrome.storage.sync.set({exclude: excludeList});
+          };
+        }
       }
     } else if (typeof tab.url === 'string' && tab.url.startsWith('file:')) {
       currentSiteHost = 'local files';
-    } else if (
-      !tab.url &&
-      typeof chrome.permissions?.addHostAccessRequest === 'function'
-    ) {
-      canRequestAccess = true;
-      const requestAccess = document.getElementById('requestaccess');
-      requestAccess.onclick = () => {
-        chrome.permissions
-          .addHostAccessRequest({tabId: tab.id})
-          .then(() => {
-            window.close();
-          })
-          .catch(() => {
-            canRequestAccess = false;
-            syncRequestAccessVisibility();
-          });
-      };
+      currentSiteIsFile = true;
     }
 
     refreshAudibleTabs();
@@ -1081,8 +1121,8 @@ function toggleOption(o) {
 function getPermissions(focusIndex = null) {
   chrome.permissions.getAll((resp) => {
     permissions = Array.isArray(resp.origins) ? resp.origins : [];
-    renderAllowedChips(focusIndex);
     permissionsHydrated = true;
+    renderAllowedChips(focusIndex);
     checkInitialHydration();
   });
 }

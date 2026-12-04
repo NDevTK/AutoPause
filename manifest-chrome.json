@@ -68,7 +68,7 @@
       "description": "Limit AutoPause usage to a window"
     }
   },
-  "permissions": ["storage", "scripting", "idle"],
+  "permissions": ["storage", "scripting", "idle", "activeTab"],
   "background": {
     "service_worker": "background.js",
     "type": "module"

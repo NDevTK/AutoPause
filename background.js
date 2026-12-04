@@ -1209,6 +1209,27 @@ function remove(tabId) {
   onPause(tabId);
 }
 
+async function maybeAddHostAccessRequest(tab) {
+  if (typeof chrome.permissions?.addHostAccessRequest !== 'function') return;
+  if (tab.url) {
+    if (!/^https?:\/\//.test(tab.url)) return;
+    let originPattern;
+    try {
+      const parsed = new URL(tab.url);
+      const host = parsed.hostname.replace(/\.+$/, '');
+      if (!host) return;
+      originPattern = `${parsed.protocol}//${host}${parsed.port ? `:${parsed.port}` : ''}/*`;
+    } catch {
+      return;
+    }
+    const hasPerm = await chrome.permissions
+      .contains({origins: [originPattern]})
+      .catch(() => true);
+    if (hasPerm) return;
+  }
+  chrome.permissions.addHostAccessRequest({tabId: tab.id}).catch(() => {});
+}
+
 async function applyAudibleChange(tab, audible, isPiP = false) {
   const tabId = tab.id;
   if (isPiP) {
@@ -1227,13 +1248,8 @@ async function applyAudibleChange(tab, audible, isPiP = false) {
       send(tabId, 'audible', hasProperty(options, 'webaudio'));
       if (tab.mutedInfo?.muted && !state.audiblePiP.has(tabId)) return;
       state.otherTabs.add(tabId);
-      if (
-        !isPiP &&
-        !tab.url &&
-        hasProperty(options, 'ask') &&
-        typeof chrome.permissions?.addHostAccessRequest === 'function'
-      ) {
-        chrome.permissions.addHostAccessRequest({tabId: tabId});
+      if (!isPiP && hasProperty(options, 'ask')) {
+        maybeAddHostAccessRequest(tab);
       }
     } else if (isPiP) {
       // Check documentPictureInPicture shadow DOM even when the opener already had media.
@@ -1709,10 +1725,19 @@ function handlePermissionsAdded(added) {
 function handlePermissionsRemoved() {
   return queueScriptSync(async () => {
     await initializationCompletePromise;
-    await syncContentScripts();
-    const tabs = await chrome.tabs.query({});
+    const origins = await syncContentScripts();
+    const [tabs, allowedTabs] = await Promise.all([
+      chrome.tabs.query({}),
+      queryMatchingTabs(origins)
+    ]);
+    const allowedIds = new Set(allowedTabs.map((tab) => tab.id));
     await Promise.all(
-      tabs.filter((tab) => !tab.url).map((tab) => disableTab(tab))
+      tabs
+        .filter(
+          (tab) =>
+            !allowedIds.has(tab.id) && !tab.url?.startsWith(location.origin)
+        )
+        .map((tab) => disableTab(tab))
     );
     save();
   });

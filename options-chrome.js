@@ -1,11 +1,12 @@
 /* global chrome */
 export {isValidPatternPort} from './match-pattern.js';
 
-export function getSiteExclude(url) {
+export function getSitePermission(url) {
   const display = url.protocol === 'https:' ? url.host : url.origin;
   return {
     pattern: `${url.origin}/*`,
-    label: `Exclude ${display}`
+    allowLabel: `Allow ${display}`,
+    excludeLabel: `Exclude ${display}`
   };
 }
 

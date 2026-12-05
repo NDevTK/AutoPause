@@ -6,6 +6,13 @@
   if (window.autoPauseWebAudioInjected) return;
   window.autoPauseWebAudioInjected = true;
 
+  if (
+    window === window.top &&
+    !window.opener &&
+    window.location?.protocol === 'about:'
+  )
+    return;
+
   const NativeAudioContext = window.AudioContext || window.webkitAudioContext;
   if (!NativeAudioContext || !window.AudioNode?.prototype?.connect) return;
 

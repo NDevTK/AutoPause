@@ -6,6 +6,13 @@
   if (window.autoPauseMicrophoneInjected) return;
   window.autoPauseMicrophoneInjected = true;
 
+  if (
+    window === window.top &&
+    !window.opener &&
+    window.location?.protocol === 'about:'
+  )
+    return;
+
   if (!window.MediaDevices || !window.MediaStreamTrack) return;
 
   const NativeMediaStreamTrack = window.MediaStreamTrack;

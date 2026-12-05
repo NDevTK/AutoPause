@@ -5,6 +5,15 @@
   if (window.autoPauseContentInjected) return false;
   window.autoPauseContentInjected = true;
 
+  if (
+    window === window.top &&
+    !window.opener &&
+    location.protocol === 'about:'
+  ) {
+    window.autoPauseContentState = 3;
+    return false;
+  }
+
   var Targets = new WeakSet();
 
   var Elements = new Map();
@@ -26,10 +35,148 @@
     : null;
   var dispatchEventFn = EventTarget.prototype.dispatchEvent;
 
-  var isStandaloneBlank =
-    window === window.top && !window.opener && location.protocol === 'about:';
-  var disabled = isStandaloneBlank;
-  window.autoPauseContentState = isStandaloneBlank ? 3 : 1;
+  var disabled = false;
+  window.autoPauseContentState = 1;
+
+  function matchesPattern(url, pattern) {
+    if (typeof pattern !== 'string') return false;
+    const protocol = url.protocol;
+    if (pattern === '<all_urls>') {
+      return (
+        protocol === 'http:' ||
+        protocol === 'https:' ||
+        protocol === 'file:' ||
+        protocol === 'ftp:'
+      );
+    }
+    if (pattern === 'file:///*') return protocol === 'file:';
+    const schemeSep = pattern.indexOf('://');
+    if (schemeSep === -1 || !pattern.endsWith('/*')) return false;
+    const scheme = pattern.slice(0, schemeSep).toLowerCase();
+    if (
+      scheme === '*'
+        ? protocol !== 'http:' && protocol !== 'https:'
+        : `${scheme}:` !== protocol
+    ) {
+      return false;
+    }
+    const authority = pattern.slice(schemeSep + 3, -2);
+    let rawHost = authority;
+    let port = null;
+    if (authority.startsWith('[')) {
+      const closeIdx = authority.indexOf(']');
+      if (closeIdx === -1) return false;
+      rawHost = authority.slice(0, closeIdx + 1);
+      if (authority.length > closeIdx + 1) {
+        if (authority[closeIdx + 1] !== ':') return false;
+        port = authority.slice(closeIdx + 2);
+      }
+    } else {
+      const colonIdx = authority.indexOf(':');
+      if (colonIdx !== -1) {
+        rawHost = authority.slice(0, colonIdx);
+        port = authority.slice(colonIdx + 1);
+      }
+    }
+    if (port !== null && port !== '*') {
+      const effectivePort =
+        url.port ||
+        (protocol === 'https:'
+          ? '443'
+          : protocol === 'http:'
+            ? '80'
+            : protocol === 'ftp:'
+              ? '21'
+              : '');
+      if (port !== effectivePort) return false;
+    }
+    const normHost = rawHost.toLowerCase();
+    if (normHost === '*') return true;
+    const urlHost = url.hostname.toLowerCase().replace(/\.+$/, '');
+    if (normHost.startsWith('*.')) {
+      const base = normHost.slice(2);
+      return urlHost === base || urlHost.endsWith(`.${base}`);
+    }
+    return normHost === urlHost;
+  }
+
+  function isCurrentDocAllowed(origins, exclude) {
+    if (!Array.isArray(origins) || origins.length === 0) return false;
+    const raw =
+      location.protocol === 'http:' ||
+      location.protocol === 'https:' ||
+      location.protocol === 'file:' ||
+      location.protocol === 'ftp:'
+        ? location.href
+        : location.origin;
+    if (!raw || raw === 'null') {
+      return (
+        origins.includes('<all_urls>') &&
+        (!Array.isArray(exclude) || exclude.length === 0)
+      );
+    }
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return false;
+    }
+    if (!origins.some((p) => matchesPattern(parsed, p))) return false;
+    if (
+      Array.isArray(exclude) &&
+      exclude.some((p) => matchesPattern(parsed, p))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function disableSelf(notifySubframe) {
+    if (disabled) return;
+    let hadActiveMedia = Elements.size > 0;
+    if (!hadActiveMedia) {
+      for (const [, data] of AudioContexts) {
+        if (data.active || data.wasPlaying) {
+          hadActiveMedia = true;
+          break;
+        }
+      }
+    }
+    const hadActiveMic = hasMic;
+    disabled = true;
+    window.autoPauseContentState = 2;
+    DisabledDetached.clear();
+    Elements.forEach((data, e) => {
+      if (
+        !pruneDead(e) &&
+        !e.paused &&
+        !data.wasPlaying &&
+        getRootNode.call(e) !== e.ownerDocument
+      ) {
+        DisabledDetached.add(e);
+        const drop = () => DisabledDetached.delete(e);
+        e.addEventListener('pause', drop, {once: true, passive: true});
+        e.addEventListener('emptied', drop, {once: true, passive: true});
+      }
+    });
+    resume(false);
+    Elements.forEach((data) => {
+      try {
+        data.controller?.abort();
+      } catch {}
+    });
+    Elements.clear();
+    hasMic = false;
+    AudioContexts.forEach((data) => {
+      data.active = false;
+    });
+    if (notifySubframe && (hadActiveMedia || hadActiveMic)) {
+      chrome.runtime.sendMessage({
+        type: 'subframeDisabled',
+        userActivation: false
+      });
+    }
+  }
 
   function randomPiPToken() {
     const bytes = new Uint8Array(16);
@@ -133,39 +280,20 @@
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'disable') {
-      if (!disabled) {
-        disabled = true;
-        window.autoPauseContentState = isStandaloneBlank ? 3 : 2;
-        DisabledDetached.clear();
-        Elements.forEach((data, e) => {
-          if (
-            !pruneDead(e) &&
-            !e.paused &&
-            !data.wasPlaying &&
-            getRootNode.call(e) !== e.ownerDocument
-          ) {
-            DisabledDetached.add(e);
-            const drop = () => DisabledDetached.delete(e);
-            e.addEventListener('pause', drop, {once: true, passive: true});
-            e.addEventListener('emptied', drop, {once: true, passive: true});
-          }
-        });
-        resume(false);
-        Elements.forEach((data) => {
-          try {
-            data.controller?.abort();
-          } catch {}
-        });
-        Elements.clear();
-        hasMic = false;
-        AudioContexts.forEach((data) => {
-          data.active = false;
-        });
+      disableSelf(false);
+      return;
+    }
+    if (message.type === 'syncAccess') {
+      if (
+        !disabled &&
+        !isCurrentDocAllowed(message.body?.origins, message.body?.exclude)
+      ) {
+        disableSelf(true);
       }
       return;
     }
     if (disabled) {
-      if (message.type !== 'enable' || isStandaloneBlank) return;
+      if (message.type !== 'enable') return;
       disabled = false;
       window.autoPauseContentState = 1;
       sendResponse('true');

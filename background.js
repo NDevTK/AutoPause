@@ -689,6 +689,11 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
   )
     return;
   if (state.ignoredTabs.has(senderTab.id)) return;
+  if (message.type === 'subframeDisabled') {
+    await cleanupDisabledSubframeState(senderTab);
+    save();
+    return;
+  }
   const removedOther = state.otherTabs.delete(senderTab.id);
   switch (message.type) {
     case 'hidden':
@@ -901,8 +906,9 @@ function onPause(id) {
 
 let tabChangeSeq = 0;
 let tabChangeApplied = 0;
+let activeWindowId = null;
 
-async function tabChange(tab) {
+async function tabChange(tab, winType = null) {
   const mappedOpenerId = state.pipOpeners.get(tab.id);
   const targetId = mappedOpenerId ?? tab.id;
   if (state.ignoredTabs.has(targetId)) {
@@ -923,6 +929,10 @@ async function tabChange(tab) {
   )
     return;
 
+  const sameMultiTabWindow =
+    activeWindowId === tab.windowId &&
+    state.activeTab !== null &&
+    state.activeTab !== tab.id;
   const seq = ++tabChangeSeq;
   if (mappedOpenerId !== undefined) {
     const pipId = tab.id;
@@ -940,6 +950,9 @@ async function tabChange(tab) {
       return;
   } else if (
     // Fallback before pairing completes for a newly created documentPictureInPicture window.
+    winType !== 'normal' &&
+    !sameMultiTabWindow &&
+    tab.index === 0 &&
     (!tab.url || tab.url === 'about:blank') &&
     !state.media.has(tab.id) &&
     (await sendRaw(tab.id, 'documentPiP')) === 'true'
@@ -949,6 +962,7 @@ async function tabChange(tab) {
   // A newer tab change was applied while waiting.
   if (seq < tabChangeApplied) return;
   tabChangeApplied = seq;
+  activeWindowId = tab.windowId;
 
   if (focusTimer !== null) {
     clearTimeout(focusTimer);
@@ -1041,7 +1055,7 @@ chrome.windows.onFocusChanged.addListener(async (id) => {
       return;
     }
     if (!win.focused || !tab || seq !== tabChangeSeq) return;
-    await tabChange(tab);
+    await tabChange(tab, win.type);
   }, 200);
 });
 
@@ -1535,6 +1549,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     tabId = openerId;
   } else if (
     hasProperty(changeInfo, 'audible') &&
+    tab.index === 0 &&
     (!tab.url || tab.url === 'about:blank') &&
     !state.media.has(tabId) &&
     (await sendRaw(tabId, 'documentPiP')) === 'true'
@@ -1857,6 +1872,36 @@ async function probeTabDocuments(tabId) {
   return Array.isArray(results) ? results : [];
 }
 
+async function executeInDocuments(tabId, documentIds, details) {
+  if (documentIds.length === 0) return [];
+  try {
+    const res = await chrome.scripting.executeScript({
+      ...details,
+      target: {
+        tabId,
+        documentIds
+      }
+    });
+    return Array.isArray(res) ? res : [];
+  } catch {
+    if (documentIds.length === 1) return [];
+    const settled = await Promise.all(
+      documentIds.map((documentId) =>
+        chrome.scripting
+          .executeScript({
+            ...details,
+            target: {
+              tabId,
+              documentIds: [documentId]
+            }
+          })
+          .catch(() => [])
+      )
+    );
+    return settled.flat();
+  }
+}
+
 async function syncSingleTabDocuments(
   targetTabId,
   origins,
@@ -1866,105 +1911,89 @@ async function syncSingleTabDocuments(
   opaqueFallbackUrl
 ) {
   const probed = await probeTabDocuments(targetTabId);
-  const newDocuments = [];
-  const syncedOptionalDocs = [];
-  let reenabledAny = false;
-  let disabledAny = false;
+  const toDisableDocIds = [];
+  const newContentDocIds = [];
+  const fullMainDocIds = [];
+  const reenableDocIds = [];
+  const optionalOnlyDocIds = [];
 
-  await Promise.all(
-    probed.map(async (entry) => {
-      const documentId = entry?.documentId;
-      if (typeof documentId !== 'string' || !Array.isArray(entry.result)) {
-        return;
+  for (const entry of probed) {
+    const documentId = entry?.documentId;
+    if (typeof documentId !== 'string' || !Array.isArray(entry.result)) {
+      continue;
+    }
+    const [rawUrl, contentState] = entry.result;
+    if (contentState === 3) continue;
+    const docUrl = parseMatchableUrl(rawUrl, opaqueFallbackUrl);
+    const isAllowed =
+      docUrl !== null &&
+      matchesAnyPattern(docUrl, origins) &&
+      !matchesAnyPattern(docUrl, excludedPatterns);
+    if (!isAllowed) {
+      if (contentState === 1) {
+        toDisableDocIds.push(documentId);
       }
-      const [rawUrl, contentState] = entry.result;
-      if (contentState === 3) return;
-      const docUrl = parseMatchableUrl(rawUrl, opaqueFallbackUrl);
-      const isAllowed =
-        docUrl !== null &&
-        matchesAnyPattern(docUrl, origins) &&
-        !matchesAnyPattern(docUrl, excludedPatterns);
-      if (!isAllowed) {
-        if (contentState === 1) {
-          disabledAny = true;
-          await chrome.tabs
-            .sendMessage(targetTabId, {type: 'disable'}, {documentId})
-            .catch(() => {});
-        }
-        return;
-      }
-      const allowMainWorld = !matchesAnyPattern(
-        docUrl,
-        unsupportedWindowScripts
-      );
-      if (contentState === 0) {
-        const injected = await chrome.scripting
-          .executeScript({
-            target: {
-              tabId: targetTabId,
-              documentIds: [documentId]
-            },
-            files: ['ContentScript.js'],
-            injectImmediately: true
-          })
-          .catch(() => []);
-        if (injected?.[0]?.result === true) {
-          newDocuments.push({tabId: targetTabId, documentId});
-        }
-        if (allowMainWorld) {
-          await chrome.scripting
-            .executeScript({
-              target: {
-                tabId: targetTabId,
-                documentIds: [documentId]
-              },
-              files: ['WindowScript.js', ...optionalFiles],
-              world: 'MAIN',
-              injectImmediately: true
-            })
-            .catch(() => {});
-        }
-      } else if (contentState === 2) {
-        if (allowMainWorld) {
-          await chrome.scripting
-            .executeScript({
-              target: {
-                tabId: targetTabId,
-                documentIds: [documentId]
-              },
-              files: ['WindowScript.js', ...optionalFiles],
-              world: 'MAIN',
-              injectImmediately: true
-            })
-            .catch(() => {});
-        }
-        const res = await chrome.tabs
-          .sendMessage(targetTabId, {type: 'enable'}, {documentId})
-          .catch(() => null);
-        if (res === 'true') {
-          reenabledAny = true;
-        }
-      } else if (
-        contentState === 1 &&
-        injectOptional &&
-        allowMainWorld &&
-        optionalFiles.length > 0
-      ) {
-        await chrome.scripting
-          .executeScript({
-            target: {
-              tabId: targetTabId,
-              documentIds: [documentId]
-            },
-            files: optionalFiles,
-            world: 'MAIN',
-            injectImmediately: true
-          })
-          .catch(() => {});
-        syncedOptionalDocs.push({tabId: targetTabId, documentId});
-      }
-    })
-  );
+      continue;
+    }
+    const allowMainWorld = !matchesAnyPattern(docUrl, unsupportedWindowScripts);
+    if (contentState === 0) {
+      newContentDocIds.push(documentId);
+      if (allowMainWorld) fullMainDocIds.push(documentId);
+    } else if (contentState === 2) {
+      if (allowMainWorld) fullMainDocIds.push(documentId);
+      reenableDocIds.push(documentId);
+    } else if (
+      contentState === 1 &&
+      injectOptional &&
+      allowMainWorld &&
+      optionalFiles.length > 0
+    ) {
+      optionalOnlyDocIds.push(documentId);
+    }
+  }
+
+  const [injectedContent] = await Promise.all([
+    executeInDocuments(targetTabId, newContentDocIds, {
+      files: ['ContentScript.js'],
+      injectImmediately: true
+    }),
+    executeInDocuments(targetTabId, fullMainDocIds, {
+      files: ['WindowScript.js', ...optionalFiles],
+      world: 'MAIN',
+      injectImmediately: true
+    }),
+    executeInDocuments(targetTabId, optionalOnlyDocIds, {
+      files: optionalFiles,
+      world: 'MAIN',
+      injectImmediately: true
+    }),
+    ...toDisableDocIds.map((documentId) =>
+      chrome.tabs
+        .sendMessage(targetTabId, {type: 'disable'}, {documentId})
+        .catch(() => {})
+    )
+  ]);
+
+  const enableResponses =
+    reenableDocIds.length > 0
+      ? await Promise.all(
+          reenableDocIds.map((documentId) =>
+            chrome.tabs
+              .sendMessage(targetTabId, {type: 'enable'}, {documentId})
+              .catch(() => null)
+          )
+        )
+      : [];
+
+  const newDocuments = injectedContent
+    .filter((r) => r?.result === true && typeof r.documentId === 'string')
+    .map((r) => ({tabId: targetTabId, documentId: r.documentId}));
+  const syncedOptionalDocs = optionalOnlyDocIds.map((documentId) => ({
+    tabId: targetTabId,
+    documentId
+  }));
+  const reenabledAny = enableResponses.includes('true');
+  const disabledAny = toDisableDocIds.length > 0;
 
   return {newDocuments, reenabledAny, disabledAny, syncedOptionalDocs};
 }
@@ -2000,29 +2029,6 @@ async function cleanupDisabledSubframeState(tab) {
   if (state.micTabs.has(tabId) && (await send(tabId, 'hasMic')) !== 'true') {
     onMicStop(tabId);
   }
-}
-
-async function disableMatchingSubframes(targetTabId, patterns) {
-  const probed = await probeTabDocuments(targetTabId);
-  let disabledAny = false;
-  await Promise.all(
-    probed.map(async (entry) => {
-      const documentId = entry?.documentId;
-      if (typeof documentId !== 'string' || !Array.isArray(entry.result)) {
-        return;
-      }
-      const [rawUrl, contentState] = entry.result;
-      if (contentState !== 1) return;
-      const docUrl = parseMatchableUrl(rawUrl);
-      if (docUrl !== null && matchesAnyPattern(docUrl, patterns)) {
-        disabledAny = true;
-        await chrome.tabs
-          .sendMessage(targetTabId, {type: 'disable'}, {documentId})
-          .catch(() => {});
-      }
-    })
-  );
-  return disabledAny;
 }
 
 async function syncExtensionScripts({injectOptional = false} = {}) {
@@ -2166,14 +2172,17 @@ function handleExcludeChange(prevExclude, nextExclude) {
     }
     if (addedExclusions.length === 0) return;
     const origins = await syncContentScripts();
+    if (origins.length === 0) return;
+    const excludedPatterns = nextExclude.concat(unsupportedScripts);
     const [allowedTabs, excludedTabs] = await Promise.all([
       queryMatchingTabs(origins),
       queryMatchingTabs(addedExclusions)
     ]);
     const excludedIds = new Set(excludedTabs.map((t) => t.id));
+    const accessPayload = {origins, exclude: excludedPatterns};
     await Promise.all([
       ...excludedTabs.map((tab) => disableTab(tab)),
-      ...allowedTabs.map(async (tab) => {
+      ...allowedTabs.map((tab) => {
         if (
           !tab.id ||
           state.pipOpeners.has(tab.id) ||
@@ -2181,16 +2190,7 @@ function handleExcludeChange(prevExclude, nextExclude) {
           tab.url?.startsWith(location.origin)
         )
           return;
-        const pipId = getPiPTabId(tab.id);
-        const [tabDisabled, pipDisabled] = await Promise.all([
-          disableMatchingSubframes(tab.id, addedExclusions),
-          pipId !== null
-            ? disableMatchingSubframes(pipId, addedExclusions)
-            : false
-        ]);
-        if (tabDisabled || pipDisabled) {
-          await cleanupDisabledSubframeState(tab);
-        }
+        return send(tab.id, 'syncAccess', accessPayload);
       })
     ]);
     save();
@@ -2204,19 +2204,30 @@ function handlePermissionsAdded() {
 function handlePermissionsRemoved() {
   return queueScriptSync(async () => {
     await initializationCompletePromise;
-    const origins = await syncContentScripts();
+    const [origins, currentExclude] = await Promise.all([
+      syncContentScripts(),
+      getExclude()
+    ]);
     const [tabs, allowedTabs] = await Promise.all([
       chrome.tabs.query({}),
       queryMatchingTabs(origins)
     ]);
     const allowedIds = new Set(allowedTabs.map((tab) => tab.id));
+    const excludedPatterns = currentExclude.concat(unsupportedScripts);
+    const accessPayload = {origins, exclude: excludedPatterns};
     await Promise.all(
-      tabs
-        .filter(
-          (tab) =>
-            !allowedIds.has(tab.id) && !tab.url?.startsWith(location.origin)
+      tabs.map((tab) => {
+        if (
+          !tab.id ||
+          state.pipOpeners.has(tab.id) ||
+          tab.url?.startsWith(location.origin)
         )
-        .map((tab) => disableTab(tab))
+          return;
+        if (!allowedIds.has(tab.id)) {
+          return disableTab(tab);
+        }
+        return send(tab.id, 'syncAccess', accessPayload);
+      })
     );
     save();
   });

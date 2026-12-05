@@ -110,7 +110,10 @@ export function normalizeMatchPattern(
   if (port !== null && !validatePort(scheme, port)) {
     return null;
   }
-  const portSuffix = port !== null && port !== '*' ? `:${port}` : '';
+  const portSuffix =
+    port !== null && port !== '*' && !isDefaultPort(scheme, port)
+      ? `:${port}`
+      : '';
 
   if (rawHost === '*') {
     return `${scheme}://*${portSuffix}/*`;
@@ -126,6 +129,14 @@ export function normalizeMatchPattern(
   if (rawHost.includes('*')) return null;
   const canonHost = canonicalizePatternHost(rawHost);
   return canonHost !== null ? `${scheme}://${canonHost}${portSuffix}/*` : null;
+}
+
+function isDefaultPort(scheme, port) {
+  return (
+    (scheme === 'http' && port === '80') ||
+    (scheme === 'https' && port === '443') ||
+    (scheme === 'ftp' && port === '21')
+  );
 }
 
 function stripPortFromAuthority(authority) {
@@ -175,6 +186,78 @@ export function suggestOriginPattern(
     return normalizeMatchPattern(`${scheme}://${hostOnly}`, validatePort);
   }
   return null;
+}
+
+export function matchesUrlPattern(url, pattern) {
+  if (!url || typeof pattern !== 'string') return false;
+  const protocol = url.protocol;
+  if (pattern === '<all_urls>') {
+    return (
+      protocol === 'http:' ||
+      protocol === 'https:' ||
+      protocol === 'file:' ||
+      protocol === 'ftp:'
+    );
+  }
+  if (pattern === 'file:///*') {
+    return protocol === 'file:';
+  }
+  const schemeSep = pattern.indexOf('://');
+  if (schemeSep === -1 || !pattern.endsWith('/*')) return false;
+  const scheme = pattern.slice(0, schemeSep).toLowerCase();
+  if (
+    scheme === '*'
+      ? protocol !== 'http:' && protocol !== 'https:'
+      : `${scheme}:` !== protocol
+  ) {
+    return false;
+  }
+  const authority = pattern.slice(schemeSep + 3, -2);
+  let rawHost = authority;
+  let port = null;
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    if (closeIdx === -1) return false;
+    rawHost = authority.slice(0, closeIdx + 1);
+    if (authority.length > closeIdx + 1) {
+      if (authority[closeIdx + 1] !== ':') return false;
+      port = authority.slice(closeIdx + 2);
+    }
+  } else {
+    const colonIdx = authority.indexOf(':');
+    if (colonIdx !== -1) {
+      rawHost = authority.slice(0, colonIdx);
+      port = authority.slice(colonIdx + 1);
+    }
+  }
+  if (port !== null && port !== '*') {
+    const effectivePort =
+      url.port ||
+      (protocol === 'https:'
+        ? '443'
+        : protocol === 'http:'
+          ? '80'
+          : protocol === 'ftp:'
+            ? '21'
+            : '');
+    if (port !== effectivePort) return false;
+  }
+  const normHost = rawHost.toLowerCase();
+  if (normHost === '*') return true;
+  const urlHost = stripTrailingDots(url.hostname.toLowerCase());
+  if (normHost.startsWith('*.')) {
+    const base = normHost.slice(2);
+    return urlHost === base || urlHost.endsWith(`.${base}`);
+  }
+  return normHost === urlHost;
+}
+
+export function matchesAnyPattern(url, patterns) {
+  if (!url || !Array.isArray(patterns)) return false;
+  for (const pattern of patterns) {
+    if (matchesUrlPattern(url, pattern)) return true;
+  }
+  return false;
 }
 
 export function formatMatchPattern(pattern) {

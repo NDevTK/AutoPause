@@ -44,7 +44,7 @@ function extractMainShortcutKey(event) {
   if (letterMatch) return {key: letterMatch[1], standalone: false};
   const digitMatch = /^Digit([0-9])$/.exec(event.code);
   if (digitMatch) return {key: digitMatch[1], standalone: false};
-  if (/^F(?:[1-9]|1[0-9])$/.test(event.key)) {
+  if (/^F(?:[1-9]|1[0-2])$/.test(event.key)) {
     return {key: event.key, standalone: true};
   }
   if (mediaKeys.has(event.key)) {
@@ -69,7 +69,7 @@ function shortcutFromKeyboardEvent(event) {
   const main = extractMainShortcutKey(event);
   if (!main) {
     return {
-      error: 'Unsupported key — use A–Z, 0–9, F1–F19, arrows, Space, or ./,'
+      error: 'Unsupported key — use A–Z, 0–9, F1–F12, arrows, Space, or ./,'
     };
   }
   if (mediaKeys.has(main.key)) {
@@ -110,6 +110,13 @@ var shortcuts = document.getElementById('shortcuts');
 var shortcutError = null;
 var footerEl = null;
 
+function getCommandLabel(command) {
+  return (
+    command.description ||
+    (command.name === '_execute_action' ? 'Open AutoPause popup' : command.name)
+  );
+}
+
 function clearShortcutError() {
   if (shortcutError && !shortcuts.querySelector('input:invalid')) {
     shortcutError.textContent = '';
@@ -145,7 +152,7 @@ async function applyShortcut(command, nextShortcut, input, clearBtn) {
     syncShortcutsBadge();
     if (nextShortcut) input.blur();
   } catch {
-    const msg = `Invalid or unavailable shortcut "${nextShortcut}" for ${command.description || command.name}`;
+    const msg = `Invalid or unavailable shortcut "${nextShortcut}" for ${getCommandLabel(command)}`;
     input.setCustomValidity(msg);
     showShortcutError(msg);
   }
@@ -157,6 +164,7 @@ async function getCommands() {
   commands = await browser.commands.getAll();
   commands.forEach((command) => {
     const id = command.name + 'shortcut';
+    const commandLabel = getCommandLabel(command);
     const existingInput = document.getElementById(id);
     if (existingInput) {
       existingInput.value = command.shortcut || '';
@@ -171,7 +179,7 @@ async function getCommands() {
     row.className = 'shortcut-row';
 
     const label = document.createElement('label');
-    label.textContent = command.description || command.name;
+    label.textContent = commandLabel;
     label.setAttribute('for', id);
 
     const control = document.createElement('div');
@@ -189,10 +197,7 @@ async function getCommands() {
     clearBtn.className = 'shortcut-clear';
     clearBtn.textContent = '×';
     clearBtn.title = 'Clear shortcut';
-    clearBtn.setAttribute(
-      'aria-label',
-      `Clear ${command.description || command.name} shortcut`
-    );
+    clearBtn.setAttribute('aria-label', `Clear ${commandLabel} shortcut`);
     clearBtn.hidden = !command.shortcut;
 
     input.addEventListener('focus', () => {
@@ -304,5 +309,6 @@ async function getCommands() {
     shortcuts.appendChild(footerEl);
   }
 
+  clearShortcutError();
   syncShortcutsBadge();
 }

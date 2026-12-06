@@ -17,6 +17,7 @@ const pendingAudible = new Map();
 const pendingWebAudio = new Map();
 const pendingPiPTokens = new Map();
 const messageAllowList = new Set();
+const seenPongDocs = new Set();
 let pongCheckPermissions = false;
 let pongCloseTimer = null;
 const lastResumed = new Map();
@@ -457,7 +458,7 @@ async function setAutoPauseWindowId(
   }
   save();
   const seq = ++windowLimitSeq;
-  const tabs = await chrome.tabs.query({});
+  const tabs = await chrome.tabs.query({discarded: false});
   if (seq !== windowLimitSeq) return;
   const toReattach = [];
   let windowActiveTabId = null;
@@ -477,15 +478,11 @@ async function setAutoPauseWindowId(
         if (tab.active && !state.ignoredTabs.has(tab.id)) {
           windowActiveTabId = tab.id;
         }
-        if (
-          !tab.discarded &&
-          prevWindowId !== null &&
-          tab.windowId !== prevWindowId
-        ) {
+        if (prevWindowId !== null && tab.windowId !== prevWindowId) {
           toReattach.push(tab);
         }
       }
-    } else if (!tab.discarded && tab.windowId !== prevWindowId) {
+    } else if (tab.windowId !== prevWindowId) {
       toReattach.push(tab);
     }
   }
@@ -611,6 +608,7 @@ function allowPong(checkPermissions) {
     clearTimeout(pongCloseTimer);
     pongCloseTimer = null;
   }
+  seenPongDocs.clear();
   if (checkPermissions) pongCheckPermissions = true;
   messageAllowList.add('pong');
 }
@@ -619,6 +617,7 @@ function scheduleClosePong() {
   if (pongCloseTimer !== null) clearTimeout(pongCloseTimer);
   pongCloseTimer = setTimeout(() => {
     pongCloseTimer = null;
+    seenPongDocs.clear();
     messageAllowList.delete('pong');
     pongCheckPermissions = false;
   }, 500);
@@ -723,11 +722,15 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
   }
   const isPong = message.type === 'pong';
   const checkPermissions = pongCheckPermissions;
-  if (
-    isPong &&
-    (!messageAllowList.has('pong') || typeof sender.documentId !== 'string')
-  ) {
-    return;
+  if (isPong) {
+    if (
+      !messageAllowList.has('pong') ||
+      typeof sender.documentId !== 'string' ||
+      seenPongDocs.has(sender.documentId)
+    ) {
+      return;
+    }
+    seenPongDocs.add(sender.documentId);
   }
   let senderTab = sender.tab;
   const mappedOpenerId = state.pipOpeners.get(senderTab.id);
@@ -844,6 +847,7 @@ chrome.tabs.onReplaced.addListener(async (newId, oldId) => {
     state.ignoredTabs.delete(oldId);
     changed = true;
   }
+  const transferBg = state.backgroundaudio.has(oldId);
   for (const [pipId, openerId] of state.pipOpeners) {
     if (pipId === oldId || openerId === oldId) {
       state.pipOpeners.delete(pipId);
@@ -853,6 +857,10 @@ chrome.tabs.onReplaced.addListener(async (newId, oldId) => {
   if (state.audiblePiP.delete(oldId)) changed = true;
   if (state.micTabs.delete(oldId)) changed = true;
   if (remove(oldId)) changed = true;
+  if (transferBg) {
+    state.backgroundaudio.add(newId);
+    changed = true;
+  }
   if (changed) save();
 });
 
@@ -2028,7 +2036,7 @@ async function syncSingleTabDocuments(
     }
   }
 
-  const [injectedContent] = await Promise.all([
+  const [injectedContent, , injectedOptional] = await Promise.all([
     executeInDocuments(targetTabId, newContentDocIds, {
       files: ['ContentScript.js'],
       injectImmediately: true
@@ -2059,10 +2067,12 @@ async function syncSingleTabDocuments(
   const newDocuments = injectedContent
     .filter((r) => r?.result === true && typeof r.documentId === 'string')
     .map((r) => ({tabId: targetTabId, documentId: r.documentId}));
-  const syncedOptionalDocs = optionalOnlyDocIds.map((documentId) => ({
-    tabId: targetTabId,
-    documentId
-  }));
+  const syncedOptionalDocs = injectedOptional
+    .filter((r) => typeof r?.documentId === 'string')
+    .map((r) => ({
+      tabId: targetTabId,
+      documentId: r.documentId
+    }));
   const reenabledAny = enableResponses.includes('true');
 
   return {newDocuments, reenabledAny, syncedOptionalDocs};
@@ -2161,10 +2171,11 @@ async function verifySenderDocumentAccess(sender, senderTab, checkPermissions) {
 }
 
 function isTrackableTab(tab) {
-  return Boolean(
-    tab.id &&
-    !state.pipOpeners.has(tab.id) &&
-    !tab.url?.startsWith(location.origin)
+  if (!tab.id || state.pipOpeners.has(tab.id)) return false;
+  if (!tab.url) return true;
+  return (
+    /^(?:https?|file|ftp|blob|data):/i.test(tab.url) ||
+    /^about:(?:blank|srcdoc)(?:[?#]|$)/i.test(tab.url)
   );
 }
 

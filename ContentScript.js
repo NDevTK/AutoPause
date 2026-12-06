@@ -1016,7 +1016,14 @@
         MicTracks.clear();
         send('micStop');
       }
-      if (Elements.size > 0 || AudioContexts.size > 0) send('pause');
+      let hasActiveAudioCtx = false;
+      for (const [, data] of AudioContexts) {
+        if (data.active || data.wasPlaying) {
+          hasActiveAudioCtx = true;
+          break;
+        }
+      }
+      if (Elements.size > 0 || hasActiveAudioCtx) send('pause');
     },
     {
       passive: true
@@ -1044,10 +1051,6 @@
     capture: true,
     passive: true
   });
-
-  function hasProperty(value, key) {
-    return Object.prototype.hasOwnProperty.call(value, key);
-  }
 
   function shadow(e) {
     try {

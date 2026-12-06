@@ -460,7 +460,7 @@ async function setAutoPauseWindowId(
   const toReattach = [];
   let windowActiveTabId = null;
   for (const tab of tabs) {
-    if (!tab.id || state.pipOpeners.has(tab.id)) continue;
+    if (!isTrackableTab(tab)) continue;
     if (state.autoPauseWindow !== null) {
       if (tab.windowId !== state.autoPauseWindow) {
         releaseTab(tab.id);
@@ -475,11 +475,15 @@ async function setAutoPauseWindowId(
         if (tab.active && !state.ignoredTabs.has(tab.id)) {
           windowActiveTabId = tab.id;
         }
-        if (prevWindowId !== null && tab.windowId !== prevWindowId) {
+        if (
+          !tab.discarded &&
+          prevWindowId !== null &&
+          tab.windowId !== prevWindowId
+        ) {
           toReattach.push(tab);
         }
       }
-    } else if (tab.windowId !== prevWindowId) {
+    } else if (!tab.discarded && tab.windowId !== prevWindowId) {
       toReattach.push(tab);
     }
   }
@@ -503,8 +507,12 @@ async function setAutoPauseWindowId(
       }
     }
   }
-  for (const tab of toReattach) {
-    await reattachTab(tab);
+  if (toReattach.length > 0) {
+    await Promise.all(
+      toReattach.map((tab) =>
+        seq === windowLimitSeq ? reattachTab(tab) : null
+      )
+    );
     if (seq !== windowLimitSeq) return;
   }
   save();

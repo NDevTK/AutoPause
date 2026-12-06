@@ -995,10 +995,10 @@ function samePairs(a, b) {
 chrome.storage.onChanged.addListener((result, areaName) => {
   if (areaName === 'session') {
     if (
-      typeof result.state === 'object' &&
-      result.state !== null &&
-      typeof result.state.newValue === 'object' &&
-      result.state.newValue !== null
+      typeof result.ui === 'object' &&
+      result.ui !== null &&
+      typeof result.ui.newValue === 'object' &&
+      result.ui.newValue !== null
     ) {
       const prevWindow = sessionState.autoPauseWindow;
       const prevPipOpeners = sessionState.pipOpeners;
@@ -1011,7 +1011,7 @@ chrome.storage.onChanged.addListener((result, areaName) => {
           autoPauseWindow: null,
           manualPaused: false
         },
-        result.state.newValue
+        result.ui.newValue
       );
       if (
         prevWindow !== sessionState.autoPauseWindow ||
@@ -1178,10 +1178,10 @@ function refreshCurrentTab() {
     });
   };
 
-  chrome.storage.session.get('state', (result) => {
+  chrome.storage.session.get('ui', (result) => {
     void chrome.runtime.lastError;
-    if (typeof result?.state === 'object' && result.state !== null) {
-      sessionState = Object.assign(sessionState, result.state);
+    if (typeof result?.ui === 'object' && result.ui !== null) {
+      sessionState = Object.assign(sessionState, result.ui);
       syncTabContext();
     }
     sessionHydrated = true;

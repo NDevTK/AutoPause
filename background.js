@@ -5,11 +5,45 @@ import {
   matchesAnyPattern,
   normalizeMatchPattern
 } from './match-pattern.js';
+import {
+  authorizePendingTab,
+  clearLegacyMedia,
+  clearTabMedia,
+  clearTabMuteFlags,
+  createState,
+  deauthorizePendingTab,
+  getBroadcastTargets,
+  getResumeTab,
+  getStoredPreferred,
+  hasAnyAudibleMedia,
+  hasAnyTrackedMedia,
+  hasMutedMedia,
+  hasResumableMedia,
+  hydrateSessionState,
+  isAudibleMedia,
+  isPausedByUs,
+  isPausedPending,
+  isPendingAuthorized,
+  isPendingMedia,
+  isSelfMuted,
+  isTabMuted,
+  markAudibleMedia,
+  markPendingMedia,
+  markSelfMuted,
+  markTabMuted,
+  markTabPausedByUs,
+  markTabUnpaused,
+  promoteAudibleTab,
+  serializeEngineState,
+  serializeUiState,
+  transferPiPMedia,
+  updateLegacyMedia
+} from './playback-state.js';
 
 const validatePort =
   location.protocol === 'moz-extension:' ? () => false : isValidPatternPort;
 
-var state = {};
+var state = createState();
 
 const resumelimit = 5;
 const shortMediaDuration = 3; // seconds
@@ -17,6 +51,8 @@ const shortMediaDebounce = 5000; // ms, for tabs without content script access
 const pendingAudible = new Map();
 const pendingWebAudio = new Map();
 const pendingPiPTokens = new Map();
+const tabEventSeq = new Map();
+const micEventSeq = new Map();
 const messageAllowList = new Set();
 const seenPongDocs = new Set();
 let pongCheckPermissions = false;
@@ -24,95 +60,77 @@ let pongPermittedOrigins = null;
 let pongCloseTimer = null;
 const lastResumed = new Map();
 let focusTimer = null;
-const setItems = [
-  'media',
-  'pendingMedia',
-  'pendingAuthorized',
-  'backgroundaudio',
-  'otherTabs',
-  'mutedTabs',
-  'ignoredTabs',
-  'mutedMedia',
-  'legacyMedia',
-  'audiblePiP',
-  'micTabs'
-];
 
 var options = {};
 
-state.media = new Set(); // List of tabs with confirmed-audible media.
-state.pendingMedia = new Set(); // Tabs with playing/paused content-script media not yet audible.
-state.pendingAuthorized = new Set(); // Unconfirmed media tabs currently allowed to play (not paused by AutoPause).
-state.backgroundaudio = new Set();
-state.mediaPlaying = null; // Tab ID of active media.
-state.activeTab = null;
-state.activeWindowId = null;
-state.lastPlaying = null;
-state.lastToggled = null;
-state.lastLocked = null;
-state.heldByMic = false;
-state.heldByOther = false;
-state.otherTabs = new Set(); // Tab IDs of media with no permission to access.
-state.mutedTabs = new Set(); // Tab IDs of all muted media.
-state.ignoredTabs = new Set();
-state.mutedMedia = new Set(); // Tab IDs of resumable muted media.
-state.legacyMedia = new Set(); // Tab IDs of old media.
-state.audiblePiP = new Set(); // Opener tab IDs whose documentPictureInPicture tab is audible.
-state.pipOpeners = new Map(); // Document PiP tab ID -> opener tab ID.
-state.micTabs = new Set(); // Tab IDs with an active microphone stream.
-state.mediaSeq = new Map(); // Tab ID -> play sequence number.
-state.playSeq = 0;
-state.manualPaused = false;
-state.autoPauseWindow = null;
-state.locked = false;
+function getTabEventSeq(id) {
+  return tabEventSeq.get(id) ?? 0;
+}
+
+function bumpTabEventSeq(id) {
+  const next = (tabEventSeq.get(id) ?? 0) + 1;
+  tabEventSeq.set(id, next);
+  return next;
+}
+
+function getMicEventSeq(id) {
+  return micEventSeq.get(id) ?? 0;
+}
+
+function bumpMicEventSeq(id) {
+  const next = (micEventSeq.get(id) ?? 0) + 1;
+  micEventSeq.set(id, next);
+  return next;
+}
 
 let resolveInitialization;
 const initializationCompletePromise = new Promise((resolve) => {
   resolveInitialization = resolve;
 });
 
-let savePending = false;
+let engineSavePending = false;
 let activeSavePending = false;
+let sessionFlushScheduled = false;
+let lastSavedUiJson = null;
 
-function serializeState() {
-  const temp = Object.assign({}, state);
-  for (const value of setItems) {
-    temp[value] = [...temp[value]];
-  }
-  temp.pipOpeners = [...state.pipOpeners];
-  temp.mediaSeq = [...state.mediaSeq];
-  return temp;
+function scheduleSessionFlush() {
+  if (sessionFlushScheduled) return;
+  sessionFlushScheduled = true;
+  queueMicrotask(() => {
+    sessionFlushScheduled = false;
+    const writeEngine = engineSavePending;
+    const writeActive = activeSavePending || writeEngine;
+    engineSavePending = false;
+    activeSavePending = false;
+    if (!writeEngine && !writeActive) return;
+    const payload = {};
+    if (writeEngine) {
+      payload.engine = serializeEngineState(state);
+      const uiSnapshot = serializeUiState(state);
+      const nextUiJson = JSON.stringify(uiSnapshot);
+      if (nextUiJson !== lastSavedUiJson) {
+        lastSavedUiJson = nextUiJson;
+        payload.ui = uiSnapshot;
+      }
+    }
+    if (writeActive) {
+      payload.active = {
+        activeTab: state.activeTab,
+        activeWindowId: state.activeWindowId
+      };
+    }
+    chrome.storage.session.set(payload);
+  });
 }
 
 function save() {
-  if (savePending) return;
-  savePending = true;
-  queueMicrotask(() => {
-    savePending = false;
-    activeSavePending = false;
-    chrome.storage.session.set({
-      state: serializeState(),
-      active: {
-        activeTab: state.activeTab,
-        activeWindowId: state.activeWindowId
-      }
-    });
-  });
+  engineSavePending = true;
+  scheduleSessionFlush();
 }
 
 function saveActive() {
-  if (savePending || activeSavePending) return;
   activeSavePending = true;
-  queueMicrotask(() => {
-    activeSavePending = false;
-    if (savePending) return;
-    chrome.storage.session.set({
-      active: {
-        activeTab: state.activeTab,
-        activeWindowId: state.activeWindowId
-      }
-    });
-  });
+  scheduleSessionFlush();
 }
 
 var exclude = null;
@@ -148,41 +166,11 @@ function updateBadge() {
 
 async function restore() {
   const [result, result2] = await Promise.all([
-    chrome.storage.session.get(['state', 'active']),
+    chrome.storage.session.get(['engine', 'ui', 'active']),
     chrome.storage.sync.get('options')
   ]);
-  if (typeof result.state === 'object' && result.state !== null) {
-    // Support Set();
-    for (const value of setItems) {
-      result.state[value] = new Set(result.state[value]);
-    }
-    result.state.pipOpeners = Array.isArray(result.state.pipOpeners)
-      ? new Map(result.state.pipOpeners)
-      : new Map();
-    result.state.mediaSeq = Array.isArray(result.state.mediaSeq)
-      ? new Map(result.state.mediaSeq)
-      : new Map();
-    if (typeof result.state.playSeq !== 'number') {
-      result.state.playSeq = 0;
-    }
-    state = Object.assign(state, result.state);
-    state.heldByMic = Boolean(state.heldByMic);
-    state.heldByOther = Boolean(state.heldByOther);
-  }
-  if (typeof result.active === 'object' && result.active !== null) {
-    if (
-      typeof result.active.activeTab === 'number' ||
-      result.active.activeTab === null
-    ) {
-      state.activeTab = result.active.activeTab;
-    }
-    if (
-      typeof result.active.activeWindowId === 'number' ||
-      result.active.activeWindowId === null
-    ) {
-      state.activeWindowId = result.active.activeWindowId;
-    }
-  }
+  hydrateSessionState(state, result);
+  lastSavedUiJson = JSON.stringify(serializeUiState(state));
   if (typeof result2.options === 'object' && result2.options !== null) {
     options = Object.assign({}, result2.options);
   }
@@ -191,24 +179,6 @@ async function restore() {
 }
 
 restore();
-
-function isPausedPending(id) {
-  return state.pendingMedia.has(id) && !state.pendingAuthorized.has(id);
-}
-
-function hasResumableMedia(id) {
-  return state.media.has(id) || isPausedPending(id);
-}
-
-function getStoredPreferred() {
-  if (state.lastToggled !== null) {
-    return {tabId: state.lastToggled, force: true};
-  }
-  if (state.lastLocked !== null) {
-    return {tabId: state.lastLocked, force: false};
-  }
-  return {tabId: null, force: false};
-}
 
 function maybeResumeAfterHold() {
   if (state.locked || state.manualPaused || state.micTabs.size > 0) {
@@ -224,8 +194,12 @@ function maybeResumeAfterHold() {
       state.lastToggled !== null ||
       state.lastLocked !== null)
   ) {
-    const {tabId, force} = getStoredPreferred();
-    resumeFromHold(tabId, force);
+    const {tabId, force} = getStoredPreferred(state);
+    resumePlayback({
+      preferredTab: tabId,
+      forcePreferred: force,
+      fromHold: true
+    });
     return true;
   }
   return false;
@@ -254,14 +228,15 @@ function applyOptionsUpdate(nextOptions) {
     hasProperty(prevOptions, 'muteonpause') &&
     !hasProperty(options, 'muteonpause')
   ) {
-    for (const id of [...state.mutedMedia]) {
-      if (state.media.has(id) || state.pendingMedia.has(id)) {
-        state.mutedMedia.delete(id);
-        state.mutedTabs.delete(id);
+    let changed = false;
+    for (const [id, entry] of state.tabs) {
+      if (entry.selfMuted) {
+        clearTabMuteFlags(state, id);
         setTabMuted(id, false);
+        changed = true;
       }
     }
-    save();
+    if (changed) save();
   }
   if (
     !hasProperty(prevOptions, 'ignoreother') &&
@@ -277,14 +252,13 @@ function applyOptionsUpdate(nextOptions) {
     !hasProperty(prevOptions, 'resumelimit') &&
     hasProperty(options, 'resumelimit')
   ) {
-    updateLegacyMedia();
+    syncLegacyMedia();
     save();
   } else if (
     hasProperty(prevOptions, 'resumelimit') &&
     !hasProperty(options, 'resumelimit') &&
-    state.legacyMedia.size > 0
+    clearLegacyMedia(state)
   ) {
-    state.legacyMedia.clear();
     save();
   }
   if (
@@ -377,11 +351,8 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   }
 });
 
-function onMute(tabId) {
-  state.mutedTabs.add(tabId);
-  state.media.delete(tabId);
-  state.pendingMedia.delete(tabId);
-  state.pendingAuthorized.delete(tabId);
+function onMute(tabId, resumeOnUnmute = false) {
+  markTabMuted(state, tabId, resumeOnUnmute);
   // Pause hidden muted tabs.
   if (!state.otherTabs.has(tabId) && !hasProperty(options, 'nopermission')) {
     send(tabId, 'hidden');
@@ -391,15 +362,17 @@ function onMute(tabId) {
 }
 
 function releaseTab(tabId) {
-  const hadMutedMedia = state.mutedMedia.delete(tabId);
-  if (hasProperty(options, 'muteonpause') && hadMutedMedia) {
+  bumpTabEventSeq(tabId);
+  const wasTracked =
+    isAudibleMedia(state, tabId) ||
+    isPendingMedia(state, tabId) ||
+    isTabMuted(state, tabId);
+  markTabUnpaused(state, tabId);
+  const {hadSelfMuted} = clearTabMuteFlags(state, tabId);
+  if (hasProperty(options, 'muteonpause') && hadSelfMuted) {
     setTabMuted(tabId, false);
   }
-  if (
-    state.media.has(tabId) ||
-    state.pendingMedia.has(tabId) ||
-    state.mutedTabs.has(tabId)
-  ) {
+  if (wasTracked) {
     send(tabId, 'allowplayback');
   }
 }
@@ -444,7 +417,7 @@ async function reattachTab(tab, newDocuments = true) {
   } else if (newDocuments) {
     await send(tabId, 'new');
   }
-  if ((tab.audible || pipTab?.audible) && !state.media.has(tabId)) {
+  if ((tab.audible || pipTab?.audible) && !isAudibleMedia(state, tabId)) {
     await applyAudibleChange(
       tab,
       true,
@@ -455,13 +428,14 @@ async function reattachTab(tab, newDocuments = true) {
 
 async function disableTab(tab) {
   if (!tab.id || state.pipOpeners.has(tab.id)) return;
-  const hadMutedMedia = state.mutedMedia.delete(tab.id);
-  const unmutedSelf = hasProperty(options, 'muteonpause') && hadMutedMedia;
+  const {hadSelfMuted} = clearTabMuteFlags(state, tab.id);
+  const unmutedSelf = hasProperty(options, 'muteonpause') && hadSelfMuted;
   if (unmutedSelf) {
     setTabMuted(tab.id, false);
   }
   if (!tab.discarded) send(tab.id, 'disable');
   const hadMic = state.micTabs.delete(tab.id);
+  if (hadMic) bumpMicEventSeq(tab.id);
   clearTabMediaState(tab.id);
   const inTrackedWindow =
     state.autoPauseWindow === null || state.autoPauseWindow === tab.windowId;
@@ -552,6 +526,7 @@ function setIgnoredTab(tabId, enabled = !state.ignoredTabs.has(tabId)) {
     releaseTab(tabId);
     state.ignoredTabs.add(tabId);
     const hadMic = state.micTabs.delete(tabId);
+    if (hadMic) bumpMicEventSeq(tabId);
     state.audiblePiP.delete(tabId);
     if (state.activeTab === tabId) {
       state.activeTab = null;
@@ -590,7 +565,10 @@ async function setAutoPauseWindowId(
     if (state.autoPauseWindow !== null) {
       if (tab.windowId !== state.autoPauseWindow) {
         releaseTab(tab.id);
-        if (state.micTabs.delete(tab.id)) removedAnyMic = true;
+        if (state.micTabs.delete(tab.id)) {
+          bumpMicEventSeq(tab.id);
+          removedAnyMic = true;
+        }
         state.audiblePiP.delete(tab.id);
         if (state.activeTab === tab.id) {
           state.activeTab = null;
@@ -641,80 +619,6 @@ async function setAutoPauseWindowId(
   save();
 }
 
-function resumeFromHold(preferredTab = null, forcePreferred = false) {
-  if (state.locked || state.manualPaused) return;
-  if (state.micTabs.size > 0) {
-    state.heldByMic = true;
-    return;
-  }
-  const blockedByOther =
-    state.otherTabs.size > 0 && !hasProperty(options, 'ignoreother');
-  if (blockedByOther) {
-    state.heldByOther = true;
-    if (
-      state.activeTab !== null &&
-      (hasResumableMedia(state.activeTab) ||
-        state.mutedTabs.has(state.activeTab))
-    ) {
-      releaseTab(state.activeTab);
-    }
-    return;
-  }
-
-  state.heldByMic = false;
-  state.heldByOther = false;
-  state.lastToggled = null;
-  state.lastLocked = null;
-
-  const hasPreferred =
-    preferredTab !== null &&
-    hasResumableMedia(preferredTab) &&
-    !state.ignoredTabs.has(preferredTab);
-  if (
-    (!hasPreferred || !forcePreferred) &&
-    hasProperty(options, 'disableresume')
-  ) {
-    if (
-      state.activeTab !== null &&
-      (hasResumableMedia(state.activeTab) ||
-        state.mutedTabs.has(state.activeTab))
-    ) {
-      play(state.activeTab);
-    }
-    return;
-  }
-  const result = hasPreferred ? preferredTab : getResumeTab();
-  if (
-    hasProperty(options, 'multipletabs') &&
-    state.backgroundaudio.size === 0 &&
-    (state.media.size > 0 || result !== null)
-  ) {
-    state.mediaPlaying =
-      result !== null && state.media.has(result) ? result : null;
-    if (result !== null) {
-      for (const tabId of state.media) {
-        if (!state.legacyMedia.has(tabId) || tabId === result) {
-          play(tabId, forcePreferred);
-        }
-      }
-      if (state.pendingMedia.has(result)) {
-        state.pendingAuthorized.add(result);
-        play(result, forcePreferred);
-      }
-    }
-  } else if (result !== null) {
-    // Ignore pause event due to this hotkey
-    if (state.media.has(result)) {
-      state.mediaPlaying = result;
-    } else if (state.pendingMedia.has(result)) {
-      state.pendingAuthorized.add(result);
-    }
-    play(result, forcePreferred);
-  } else if (state.activeTab !== null && state.mutedTabs.has(state.activeTab)) {
-    play(state.activeTab);
-  }
-}
-
 function setManualPaused(enabled = !state.manualPaused) {
   if (enabled === state.manualPaused) return;
   if (enabled) {
@@ -732,8 +636,12 @@ function setManualPaused(enabled = !state.manualPaused) {
   } else {
     state.manualPaused = false;
     updateBadge();
-    const {tabId, force} = getStoredPreferred();
-    resumeFromHold(tabId, force);
+    const {tabId, force} = getStoredPreferred(state);
+    resumePlayback({
+      preferredTab: tabId,
+      forcePreferred: force,
+      fromHold: true
+    });
   }
 }
 
@@ -836,21 +744,7 @@ async function pairDocumentPiP(pipId, openerId) {
   if (allowed && openerTab.mutedInfo?.muted) {
     chrome.tabs.update(pipId, {muted: true}).catch(() => {});
   }
-  const pipSeq = state.mediaSeq.get(pipId);
-  state.mediaSeq.delete(pipId);
-  const hadPipPending = state.pendingMedia.delete(pipId);
-  const hadPipAuth = state.pendingAuthorized.delete(pipId);
-  if (state.media.delete(pipId) && allowed) {
-    state.media.add(openerId);
-    if (pipSeq !== undefined) {
-      const prevSeq = state.mediaSeq.get(openerId) ?? 0;
-      state.mediaSeq.set(openerId, Math.max(prevSeq, pipSeq));
-    }
-    if (state.mediaPlaying === pipId) state.mediaPlaying = openerId;
-  } else if (hadPipPending && allowed && !state.media.has(openerId)) {
-    state.pendingMedia.add(openerId);
-    if (hadPipAuth) state.pendingAuthorized.add(openerId);
-  }
+  transferPiPMedia(state, pipId, openerId, allowed);
   if (state.activeTab === pipId || pipWin.focused) {
     await tabChange(openerTab);
   }
@@ -952,20 +846,21 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
     pendingAudible.delete(senderTab.id);
   }
   switch (message.type) {
-    case 'hidden':
-      if (!state.mutedTabs.has(senderTab.id)) break;
+    case 'hidden': {
+      if (!isTabMuted(state, senderTab.id)) break;
+      const seqSnap = getTabEventSeq(senderTab.id);
       if (await visiblePopup(senderTab.id)) break;
-      if (state.mutedTabs.has(senderTab.id)) {
+      if (getTabEventSeq(senderTab.id) !== seqSnap) break;
+      if (isTabMuted(state, senderTab.id)) {
         // Pause hidden muted tabs without mutating tab mute state or discarding.
         send(senderTab.id, 'pause');
       }
       break;
+    }
     case 'play':
+      bumpTabEventSeq(senderTab.id);
       if (senderTab.mutedInfo.muted || sender.tab.mutedInfo.muted) {
-        state.pendingMedia.delete(senderTab.id);
-        state.pendingAuthorized.delete(senderTab.id);
-        state.mutedMedia.add(senderTab.id);
-        onMute(senderTab.id);
+        onMute(senderTab.id, true);
       } else {
         // Ignore short media (e.g. notification sounds) when option is enabled.
         if (
@@ -975,7 +870,7 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
           message.duration < shortMediaDuration
         )
           break;
-        state.mutedMedia.delete(senderTab.id);
+        clearTabMuteFlags(state, senderTab.id);
         if (sender.tab.audible && sender.tab.id !== senderTab.id) {
           state.audiblePiP.add(senderTab.id);
         }
@@ -983,46 +878,50 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
           senderTab.audible || state.audiblePiP.has(senderTab.id)
         );
         if (isAudibleNow) {
-          state.pendingMedia.delete(senderTab.id);
-          state.pendingAuthorized.delete(senderTab.id);
-          state.media.add(senderTab.id);
-        } else if (!state.media.has(senderTab.id)) {
-          state.pendingMedia.add(senderTab.id);
+          markAudibleMedia(state, senderTab.id);
+        } else {
+          markPendingMedia(state, senderTab.id, false);
         }
+        markTabUnpaused(state, senderTab.id);
         save();
         onPlay(senderTab, message.body, message.userActivation);
       }
       break;
-    case 'playMuted':
+    case 'playMuted': {
+      const seqSnap = getTabEventSeq(senderTab.id);
       if (await isPlaying(senderTab.id)) break;
-      state.mutedMedia.delete(senderTab.id);
-      onMute(senderTab.id);
+      if (getTabEventSeq(senderTab.id) !== seqSnap) break;
+      onMute(senderTab.id, false);
       break;
-    case 'pause':
+    }
+    case 'pause': {
       if (
-        !state.media.has(senderTab.id) &&
-        !state.pendingMedia.has(senderTab.id) &&
-        !state.mutedTabs.has(senderTab.id) &&
-        !state.mutedMedia.has(senderTab.id) &&
+        !state.tabs.has(senderTab.id) &&
         !pendingWebAudio.has(senderTab.id) &&
         !removedOther
       )
         break;
+      const seqSnap = getTabEventSeq(senderTab.id);
       if (await isPlaying(senderTab.id)) break;
+      if (getTabEventSeq(senderTab.id) !== seqSnap) break;
       remove(senderTab.id);
       break;
+    }
     case 'micStart':
       if (hasProperty(options, 'pauseonmic')) onMicStart(senderTab);
       break;
-    case 'micStop':
+    case 'micStop': {
       if (!state.micTabs.has(senderTab.id)) break;
+      const micSeqSnap = getMicEventSeq(senderTab.id);
       if ((await send(senderTab.id, 'hasMic')) === 'true') break;
+      if (getMicEventSeq(senderTab.id) !== micSeqSnap) break;
       await onMicStop(senderTab.id, senderTab);
       break;
+    }
     case 'webaudio':
       if (
         hasProperty(options, 'webaudio') &&
-        !state.media.has(senderTab.id) &&
+        !isAudibleMedia(state, senderTab.id) &&
         (senderTab.audible ||
           sender.tab.audible ||
           state.audiblePiP.has(senderTab.id))
@@ -1036,7 +935,7 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
           id,
           setTimeout(async () => {
             pendingWebAudio.delete(id);
-            if (!hasProperty(options, 'webaudio') || state.media.has(id))
+            if (!hasProperty(options, 'webaudio') || isAudibleMedia(state, id))
               return;
             const tab = await chrome.tabs.get(id).catch(() => null);
             if (tab && (tab.audible || state.audiblePiP.has(id))) {
@@ -1080,6 +979,8 @@ chrome.tabs.onReplaced.addListener(async (newId, oldId) => {
   const hadMic = state.micTabs.delete(oldId);
   if (hadMic) changed = true;
   if (remove(oldId)) changed = true;
+  tabEventSeq.delete(oldId);
+  micEventSeq.delete(oldId);
   if (hadMic && maybeResumeAfterHold()) changed = true;
   if (transferBg) {
     state.backgroundaudio.add(newId);
@@ -1092,6 +993,7 @@ function onMicStart(tab) {
   if (state.autoPauseWindow !== null && state.autoPauseWindow !== tab.windowId)
     return;
   if (state.ignoredTabs.has(tab.id)) return;
+  bumpMicEventSeq(tab.id);
   state.micTabs.add(tab.id);
   if (state.locked || state.manualPaused) {
     save();
@@ -1099,15 +1001,14 @@ function onMicStart(tab) {
   }
   if (
     (state.mediaPlaying !== null && state.mediaPlaying !== tab.id) ||
-    state.media.size > 0 ||
-    state.pendingMedia.size > 0
+    hasAnyTrackedMedia(state)
   ) {
     state.heldByMic = true;
   }
   const selfAudibleMedia =
     !tab.mutedInfo?.muted &&
     (tab.audible || state.audiblePiP.has(tab.id)) &&
-    (state.media.has(tab.id) ||
+    (isAudibleMedia(state, tab.id) ||
       (state.otherTabs.has(tab.id) && !hasProperty(options, 'ignoreother')));
   state.mediaPlaying = selfAudibleMedia ? tab.id : null;
   if (tab.id === state.activeTab) state.lastPlaying = null;
@@ -1117,6 +1018,7 @@ function onMicStart(tab) {
 
 async function onMicStop(id, tabHint = null) {
   if (!state.micTabs.has(id)) return;
+  bumpMicEventSeq(id);
   state.micTabs.delete(id);
   if (state.micTabs.size > 0) {
     if (state.mediaPlaying === id) {
@@ -1135,7 +1037,7 @@ async function onMicStop(id, tabHint = null) {
     tab &&
     !tab.mutedInfo?.muted &&
     (tab.audible || state.audiblePiP.has(id)) &&
-    (state.media.has(id) ||
+    (isAudibleMedia(state, id) ||
       (state.otherTabs.has(id) && !hasProperty(options, 'ignoreother')))
   );
   if (isActivelyAudible) {
@@ -1146,7 +1048,7 @@ async function onMicStop(id, tabHint = null) {
   }
   if (state.mediaPlaying === id) {
     state.lastPlaying = id;
-    autoResume(id);
+    resumePlayback({excludeTab: id});
     state.heldByMic = false;
   } else {
     maybeResumeAfterHold();
@@ -1154,20 +1056,9 @@ async function onMicStop(id, tabHint = null) {
   save();
 }
 
-function updateLegacyMedia() {
+function syncLegacyMedia() {
   if (!hasProperty(options, 'resumelimit')) return;
-  const mediaList = [...state.media];
-  const cutoffIndex = mediaList.length - resumelimit;
-  for (let i = 0; i < mediaList.length; i++) {
-    const id = mediaList[i];
-    const seq = state.mediaSeq.get(id);
-    if (
-      (seq !== undefined && state.playSeq - seq >= resumelimit) ||
-      i < cutoffIndex
-    ) {
-      state.legacyMedia.add(id);
-    }
-  }
+  updateLegacyMedia(state, resumelimit);
 }
 
 function onPlay(tab, id = '', userActivation = false) {
@@ -1185,10 +1076,10 @@ function onPlay(tab, id = '', userActivation = false) {
     !state.manualPaused &&
     (state.micTabs.size === 0 || state.micTabs.has(tab.id))
   ) {
+    markTabUnpaused(state, tab.id);
     if (!tab.audible && !state.audiblePiP.has(tab.id)) {
-      state.pendingAuthorized.add(tab.id);
-      save();
-    } else if (state.mediaPlaying === null && state.media.has(tab.id)) {
+      if (authorizePendingTab(state, tab.id)) save();
+    } else if (state.mediaPlaying === null && isAudibleMedia(state, tab.id)) {
       state.mediaPlaying = tab.id;
       save();
     }
@@ -1196,31 +1087,29 @@ function onPlay(tab, id = '', userActivation = false) {
   }
   // Don't allow a different tab to hijack active media.
   if (denyPlay(tab, userActivation)) {
-    state.pendingAuthorized.delete(tab.id);
+    deauthorizePendingTab(state, tab.id);
     return pause(tab.id);
   }
 
+  markTabUnpaused(state, tab.id);
+
   if (hasProperty(options, 'muteonpause')) {
-    state.mutedMedia.delete(tab.id);
+    clearTabMuteFlags(state, tab.id);
     setTabMuted(tab.id, false);
   }
 
   if (hasProperty(options, 'permediapause') && id.length === 36)
     send(tab.id, 'pauseOther', id);
 
-  state.mutedTabs.delete(tab.id);
-
   // Wait for browser-confirmed audio output before claiming mediaPlaying, incrementing playSeq, or pausing other tabs.
   if (!tab.audible && !state.audiblePiP.has(tab.id)) {
-    state.pendingAuthorized.add(tab.id);
+    authorizePendingTab(state, tab.id);
     save();
     return;
   }
 
-  state.pendingAuthorized.delete(tab.id);
-  if (state.pendingMedia.delete(tab.id)) {
-    state.media.add(tab.id);
-  }
+  const wasTracked =
+    isAudibleMedia(state, tab.id) || isPendingMedia(state, tab.id);
 
   const prevPlaying = state.mediaPlaying;
   state.mediaPlaying = tab.id;
@@ -1233,14 +1122,10 @@ function onPlay(tab, id = '', userActivation = false) {
   state.lastLocked = null;
 
   if (tab.id == state.activeTab) state.lastPlaying = null;
-  if (state.media.has(tab.id)) {
-    state.legacyMedia.delete(tab.id);
-    // Make tab top priority.
-    state.media.delete(tab.id);
-    state.media.add(tab.id);
-    state.mediaSeq.set(tab.id, state.playSeq);
+  if (wasTracked) {
+    promoteAudibleTab(state, tab.id, state.playSeq);
   }
-  updateLegacyMedia();
+  syncLegacyMedia();
   // Pause all other media.
   pauseOther(tab.id);
   save();
@@ -1251,7 +1136,7 @@ function onPause(id) {
   // Ignore event from other tabs.
   if (id === state.mediaPlaying) {
     state.lastPlaying = id;
-    autoResume(id);
+    resumePlayback({excludeTab: id});
     save();
     return true;
   }
@@ -1307,8 +1192,8 @@ async function tabChange(tab, winType = null) {
     !sameMultiTabWindow &&
     tab.index === 0 &&
     (!tab.url || tab.url === 'about:blank') &&
-    !state.media.has(tab.id) &&
-    !state.pendingMedia.has(tab.id) &&
+    !isAudibleMedia(state, tab.id) &&
+    !isPendingMedia(state, tab.id) &&
     (winType === 'popup' ||
       (await chrome.windows.get(tab.windowId).catch(() => null))?.type ===
         'popup') &&
@@ -1346,52 +1231,15 @@ async function tabChange(tab, winType = null) {
     return;
   }
 
-  if (
-    state.media.has(tab.id) ||
-    isPausedPending(tab.id) ||
-    state.mutedTabs.has(tab.id)
-  ) {
-    if (isPausedPending(tab.id)) {
-      state.pendingAuthorized.add(tab.id);
+  if (hasResumableMedia(state, tab.id) || isTabMuted(state, tab.id)) {
+    if (isPausedPending(state, tab.id)) {
+      authorizePendingTab(state, tab.id);
       save();
     }
     play(tab.id);
   } else if (state.otherTabs.has(tab.id)) {
     onPlay(tab);
   }
-}
-
-function getResumeTab(exclude) {
-  // Prefer the active tab
-  if (
-    state.activeTab !== null &&
-    hasResumableMedia(state.activeTab) &&
-    state.activeTab !== exclude
-  ) {
-    return state.activeTab;
-  }
-
-  const useBgOnly =
-    state.backgroundaudio.size > 0 ||
-    hasProperty(options, 'pauseoninactive') ||
-    hasProperty(options, 'noauto');
-
-  if (useBgOnly) {
-    const resumableBg = Array.from(state.backgroundaudio).filter(
-      (id) =>
-        id !== exclude && hasResumableMedia(id) && !state.legacyMedia.has(id)
-    );
-    return resumableBg.length > 0 ? resumableBg.pop() : null;
-  }
-
-  const resumableMedia = Array.from(state.media).filter(
-    (id) => id !== exclude && !state.legacyMedia.has(id)
-  );
-
-  if (resumableMedia.length > 0) {
-    return resumableMedia.pop();
-  }
-  return null;
 }
 
 // User may have multiple windows open.
@@ -1449,6 +1297,7 @@ chrome.tabs.onDetached.addListener(async (id, info) => {
     state.activeWindowId = null;
   }
   const hadMic = state.micTabs.delete(id);
+  if (hadMic) bumpMicEventSeq(id);
   remove(id);
   if (hadMic) maybeResumeAfterHold();
   save();
@@ -1522,8 +1371,8 @@ async function runCommand(command, tab) {
           Number(a.windowId === currentWinId)
       );
       let targetTab = candidates[0] ?? null;
-      if (!targetTab && (state.media.size > 0 || state.pendingMedia.size > 0)) {
-        const resumeId = getResumeTab();
+      if (!targetTab && hasAnyTrackedMedia(state)) {
+        const resumeId = getResumeTab(state, options);
         if (resumeId !== null) {
           targetTab = await chrome.tabs.get(resumeId).catch(() => null);
         }
@@ -1620,7 +1469,7 @@ async function runCommand(command, tab) {
 chrome.commands.onCommand.addListener(runCommand);
 
 async function pause(id) {
-  if (state.pendingAuthorized.delete(id)) save();
+  if (deauthorizePendingTab(state, id)) save();
   // Security: Leaks to websites that a different tab is audible or that a shortcut was used. Boring DoS.
   if (hasProperty(options, 'nopermission')) {
     const tab = await chrome.tabs.get(id).catch(() => null);
@@ -1628,7 +1477,7 @@ async function pause(id) {
       tab &&
       !tab.active &&
       !tab.discarded &&
-      (state.media.has(id) ||
+      (isAudibleMedia(state, id) ||
         state.otherTabs.has(id) ||
         tab.audible ||
         state.audiblePiP.has(id))
@@ -1639,23 +1488,30 @@ async function pause(id) {
   }
   if (state.otherTabs.has(id)) return;
   lastResumed.delete(id);
-  if (
+  const needsSelfMute =
     hasProperty(options, 'muteonpause') &&
-    state.media.has(id) &&
-    !(state.mutedMedia.has(id) && state.mutedTabs.has(id))
-  ) {
+    isAudibleMedia(state, id) &&
+    !isSelfMuted(state, id);
+  if (isPausedByUs(state, id) && !needsSelfMute) return;
+  if (needsSelfMute) {
+    if (markSelfMuted(state, id)) save();
     setTabMuted(id, true);
   }
+  if (isPausedByUs(state, id)) return;
+  markTabPausedByUs(state, id);
+  save();
   await send(id, 'pause');
 }
 
 function play(id, force) {
+  bumpTabEventSeq(id);
+  markTabUnpaused(state, id);
   // Security: If muteonpause is enabled, ensure a tab is not unmuted when not wanted.
   if (
     hasProperty(options, 'muteonpause') &&
-    (state.media.has(id) || state.pendingMedia.has(id) || force)
+    (isAudibleMedia(state, id) || isPendingMedia(state, id) || force)
   ) {
-    state.mutedMedia.delete(id);
+    if (clearTabMuteFlags(state, id).hadMutedMedia) save();
     setTabMuted(id, false);
   }
   if (hasProperty(options, 'disableresume') && !force) {
@@ -1666,105 +1522,129 @@ function play(id, force) {
   }
 }
 
-function switchMedia(force = false) {
-  const result = getResumeTab(state.mediaPlaying);
-  if (result !== null) {
-    if (state.media.has(result)) {
-      state.mediaPlaying = result;
-    } else {
-      state.mediaPlaying = null;
-      if (state.pendingMedia.has(result)) {
-        state.pendingAuthorized.add(result);
-      }
+function activateResumeTarget(result, force = false) {
+  if (isAudibleMedia(state, result)) {
+    state.mediaPlaying = result;
+  } else {
+    state.mediaPlaying = null;
+    if (isPendingMedia(state, result)) {
+      authorizePendingTab(state, result);
     }
-    play(result, force);
+  }
+  play(result, force);
+}
+
+function switchMedia(force = false) {
+  const result = getResumeTab(state, options, state.mediaPlaying);
+  if (result !== null) {
+    activateResumeTarget(result, force);
   } else {
     state.mediaPlaying = null;
   }
 }
 
-function autoResume(id) {
-  if (state.locked || state.manualPaused) {
-    if (id === state.mediaPlaying) state.mediaPlaying = null;
-    return;
+function resumePlayback({
+  excludeTab = null,
+  preferredTab = null,
+  forcePreferred = false,
+  fromHold = false
+} = {}) {
+  if (excludeTab !== null && excludeTab === state.mediaPlaying) {
+    state.mediaPlaying = null;
   }
+  if (state.locked || state.manualPaused) return;
   if (state.micTabs.size > 0) {
-    if (id === state.mediaPlaying) {
-      state.mediaPlaying = null;
-      state.heldByMic = true;
-    }
+    state.heldByMic = true;
     return;
   }
-  const hasPausedActivePending =
-    state.activeTab !== null &&
-    state.activeTab !== id &&
-    isPausedPending(state.activeTab);
   const blockedByOther =
     state.otherTabs.size > 0 && !hasProperty(options, 'ignoreother');
   if (blockedByOther) {
-    if (id === state.mediaPlaying) state.mediaPlaying = null;
     if (
-      state.media.size > 0 ||
-      hasPausedActivePending ||
-      [...state.backgroundaudio].some((bgId) => isPausedPending(bgId))
+      fromHold ||
+      hasAnyAudibleMedia(state) ||
+      (state.activeTab !== null &&
+        state.activeTab !== excludeTab &&
+        isPausedPending(state, state.activeTab)) ||
+      [...state.backgroundaudio].some((bgId) => isPausedPending(state, bgId))
     ) {
       state.heldByOther = true;
     }
     if (
       state.activeTab !== null &&
-      state.activeTab !== id &&
-      (hasResumableMedia(state.activeTab) ||
-        state.mutedTabs.has(state.activeTab))
+      state.activeTab !== excludeTab &&
+      (hasResumableMedia(state, state.activeTab) ||
+        isTabMuted(state, state.activeTab))
     ) {
       releaseTab(state.activeTab);
     }
     return;
   }
-  if (hasProperty(options, 'disableresume')) {
-    if (id === state.mediaPlaying) state.mediaPlaying = null;
+
+  if (fromHold) {
+    state.heldByMic = false;
+    state.heldByOther = false;
+    state.lastToggled = null;
+    state.lastLocked = null;
+  }
+
+  const hasPreferred =
+    preferredTab !== null &&
+    hasResumableMedia(state, preferredTab) &&
+    !state.ignoredTabs.has(preferredTab);
+
+  if (
+    (!hasPreferred || !forcePreferred) &&
+    hasProperty(options, 'disableresume')
+  ) {
     if (
       state.activeTab !== null &&
-      state.activeTab !== id &&
-      (hasResumableMedia(state.activeTab) ||
-        state.mutedTabs.has(state.activeTab))
+      state.activeTab !== excludeTab &&
+      (hasResumableMedia(state, state.activeTab) ||
+        isTabMuted(state, state.activeTab))
     ) {
       play(state.activeTab);
     }
     return;
   }
-  const next = getResumeTab(id);
-  if (next === null) {
-    if (id === state.mediaPlaying) state.mediaPlaying = null;
+
+  const result = hasPreferred
+    ? preferredTab
+    : getResumeTab(state, options, excludeTab);
+  if (result === null) {
     if (
       state.activeTab !== null &&
-      state.activeTab !== id &&
-      state.mutedTabs.has(state.activeTab)
+      state.activeTab !== excludeTab &&
+      isTabMuted(state, state.activeTab)
     ) {
       play(state.activeTab);
     }
     return;
   }
+
   if (
     hasProperty(options, 'multipletabs') &&
     state.backgroundaudio.size === 0
   ) {
-    state.mediaPlaying = state.media.has(next) ? next : null;
+    state.mediaPlaying = isAudibleMedia(state, result) ? result : null;
     // Resume all non-legacy tabs when multipletabs is enabled.
-    for (const tabId of state.media) {
-      if (tabId !== id && !state.legacyMedia.has(tabId)) {
-        play(tabId);
+    for (const [tabId, entry] of state.tabs) {
+      if (
+        entry.phase === 'audible' &&
+        tabId !== excludeTab &&
+        (!entry.legacy || (fromHold && tabId === result))
+      ) {
+        play(tabId, forcePreferred);
       }
     }
-    if (state.pendingMedia.has(next)) {
-      state.pendingAuthorized.add(next);
-      play(next);
+    if (isPendingMedia(state, result)) {
+      authorizePendingTab(state, result);
+      play(result, forcePreferred);
     }
     return;
   }
-  // Make sure event is from the mediaPlaying tab.
-  if (id === state.mediaPlaying) {
-    switchMedia();
-  }
+
+  activateResumeTarget(result, forcePreferred);
 }
 
 // On tab change
@@ -1799,9 +1679,11 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   setTimeout(async () => {
     let changed = false;
     if (openerId !== undefined) {
+      const mediaSeqSnap = getTabEventSeq(openerId);
       if (
-        (state.media.has(openerId) || state.pendingMedia.has(openerId)) &&
-        !(await isPlaying(openerId))
+        (isAudibleMedia(state, openerId) || isPendingMedia(state, openerId)) &&
+        !(await isPlaying(openerId)) &&
+        getTabEventSeq(openerId) === mediaSeqSnap
       ) {
         if (remove(openerId)) changed = true;
       } else if (state.otherTabs.has(openerId)) {
@@ -1814,9 +1696,11 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
           changed = true;
         }
       }
+      const micSeqSnap = getMicEventSeq(openerId);
       if (
         state.micTabs.has(openerId) &&
-        (await send(openerId, 'hasMic')) !== 'true'
+        (await send(openerId, 'hasMic')) !== 'true' &&
+        getMicEventSeq(openerId) === micSeqSnap
       ) {
         await onMicStop(openerId);
       }
@@ -1826,30 +1710,17 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     const hadMic = state.micTabs.delete(tabId);
     if (hadMic) changed = true;
     if (remove(tabId)) changed = true;
+    tabEventSeq.delete(tabId);
+    micEventSeq.delete(tabId);
     if (hadMic && maybeResumeAfterHold()) changed = true;
     if (changed) save();
   }, 200);
 });
 
 function clearTabMediaState(tabId) {
-  let changed = false;
-  if (state.media.delete(tabId)) changed = true;
-  if (state.pendingMedia.delete(tabId)) changed = true;
-  if (state.pendingAuthorized.delete(tabId)) changed = true;
-  if (state.mediaSeq.delete(tabId)) changed = true;
-  if (state.mutedMedia.delete(tabId)) changed = true;
-  if (state.backgroundaudio.delete(tabId)) changed = true;
-  if (state.mutedTabs.delete(tabId)) changed = true;
-  if (state.legacyMedia.delete(tabId)) changed = true;
+  bumpTabEventSeq(tabId);
+  const changed = clearTabMedia(state, tabId);
   lastResumed.delete(tabId);
-  if (state.lastToggled === tabId) {
-    state.lastToggled = null;
-    changed = true;
-  }
-  if (state.lastLocked === tabId) {
-    state.lastLocked = null;
-    changed = true;
-  }
   if (pendingWebAudio.has(tabId)) {
     clearTimeout(pendingWebAudio.get(tabId));
     pendingWebAudio.delete(tabId);
@@ -1918,20 +1789,22 @@ async function applyAudibleChange(tab, audible, isPiP = false) {
     }
   }
   if (audible) {
+    bumpTabEventSeq(tabId);
+    markTabUnpaused(state, tabId);
     lastResumed.delete(tabId);
-    const wasAuthorized = state.pendingAuthorized.delete(tabId);
+    const wasAuthorized = deauthorizePendingTab(state, tabId);
     if (wasAuthorized) stateChanged = true;
-    if (state.pendingMedia.delete(tabId)) {
-      state.media.add(tabId);
+    if (isPendingMedia(state, tabId)) {
+      markAudibleMedia(state, tabId);
       stateChanged = true;
     }
-    if ((state.locked || state.manualPaused) && state.media.has(tabId)) {
+    if ((state.locked || state.manualPaused) && isAudibleMedia(state, tabId)) {
       if (stateChanged) save();
       pause(tabId);
       return;
     }
     // If no play message was received from the content script, assume there's no permission.
-    if (!state.media.has(tabId)) {
+    if (!isAudibleMedia(state, tabId)) {
       // Allow the media to check its shadow DOM and WebAudio.
       const webAudioBody = hasProperty(options, 'webaudio')
         ? hasProperty(options, 'ignoreshort')
@@ -1953,7 +1826,7 @@ async function applyAudibleChange(tab, audible, isPiP = false) {
           tabId,
           setTimeout(async () => {
             pendingAudible.delete(tabId);
-            if (state.media.has(tabId) || state.ignoredTabs.has(tabId)) {
+            if (isAudibleMedia(state, tabId) || state.ignoredTabs.has(tabId)) {
               return;
             }
             const latestTab = await chrome.tabs.get(tabId).catch(() => null);
@@ -2000,19 +1873,21 @@ async function applyAudibleChange(tab, audible, isPiP = false) {
       if (stateChanged) save();
       return;
     }
-    if (state.pendingAuthorized.delete(tabId)) stateChanged = true;
+    if (deauthorizePendingTab(state, tabId)) stateChanged = true;
     const resumedAt = lastResumed.get(tabId);
     if (resumedAt !== undefined) {
       lastResumed.delete(tabId);
+      const seqSnap = getTabEventSeq(tabId);
       if (
         Date.now() - resumedAt < 250 &&
-        state.media.has(tabId) &&
+        isAudibleMedia(state, tabId) &&
         (await isPlaying(tabId))
       ) {
         if (stateChanged) save();
         return;
       }
       if (
+        getTabEventSeq(tabId) !== seqSnap ||
         state.audiblePiP.has(tabId) ||
         (await chrome.tabs.get(tabId).catch(() => null))?.audible
       ) {
@@ -2031,7 +1906,7 @@ async function applyAudibleChange(tab, audible, isPiP = false) {
     }
     const removedOther = state.otherTabs.delete(tabId);
     if (removedOther) stateChanged = true;
-    if (state.media.has(tabId) || state.pendingMedia.has(tabId))
+    if (isAudibleMedia(state, tabId) || isPendingMedia(state, tabId))
       send(tabId, 'inaudible');
     if (onPause(tabId)) stateChanged = true;
     else if (removedOther && maybeResumeAfterHold()) stateChanged = true;
@@ -2065,8 +1940,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     hasProperty(changeInfo, 'audible') &&
     tab.index === 0 &&
     (!tab.url || tab.url === 'about:blank') &&
-    !state.media.has(tabId) &&
-    !state.pendingMedia.has(tabId) &&
+    !isAudibleMedia(state, tabId) &&
+    !isPendingMedia(state, tabId) &&
     tab.windowId !== state.activeWindowId &&
     (await chrome.windows.get(tab.windowId).catch(() => null))?.type ===
       'popup' &&
@@ -2081,7 +1956,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     let discardedChanged = false;
     if (state.audiblePiP.delete(tabId)) discardedChanged = true;
     const hadMic = state.micTabs.delete(tabId);
-    if (hadMic) discardedChanged = true;
+    if (hadMic) {
+      bumpMicEventSeq(tabId);
+      discardedChanged = true;
+    }
     if (remove(tabId)) discardedChanged = true;
     if (hadMic && maybeResumeAfterHold()) discardedChanged = true;
     if (discardedChanged) save();
@@ -2092,40 +1970,38 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       hasProperty(options, 'muteonpause') &&
       changeInfo.mutedInfo.reason === 'extension' &&
       changeInfo.mutedInfo.extensionId === chrome.runtime.id;
-    if (changeInfo.mutedInfo.muted && state.media.has(tabId)) {
-      state.mutedMedia.add(tabId);
+    if (changeInfo.mutedInfo.muted && isAudibleMedia(state, tabId)) {
       if (selfMuted) {
-        state.mutedTabs.add(tabId);
-        save();
+        if (markSelfMuted(state, tabId)) save();
       } else {
-        onMute(tabId);
+        onMute(tabId, true);
       }
-    } else if (changeInfo.mutedInfo.muted && state.pendingMedia.has(tabId)) {
+    } else if (changeInfo.mutedInfo.muted && isPendingMedia(state, tabId)) {
       if (!selfMuted) {
-        onMute(tabId);
+        onMute(tabId, false);
       }
     }
     // If the tab gets unmuted, resume it.
-    else if (!changeInfo.mutedInfo.muted && state.mutedMedia.has(tabId)) {
-      state.mutedMedia.delete(tabId);
-      state.mutedTabs.delete(tabId);
+    else if (!changeInfo.mutedInfo.muted && hasMutedMedia(state, tabId)) {
+      clearTabMuteFlags(state, tabId);
       const isAudibleNow = Boolean(tab.audible || state.audiblePiP.has(tabId));
       if (isAudibleNow) {
-        state.pendingMedia.delete(tabId);
-        state.pendingAuthorized.delete(tabId);
-        state.media.add(tabId);
-      } else if (!state.media.has(tabId)) {
-        state.pendingMedia.add(tabId);
+        markAudibleMedia(state, tabId);
+      } else if (!isAudibleMedia(state, tabId)) {
+        markPendingMedia(state, tabId, false);
       }
       if (
         state.locked ||
         state.manualPaused ||
         (state.micTabs.size > 0 && !state.micTabs.has(tabId))
       ) {
-        if (isAudibleNow) pause(tabId);
+        if (isAudibleNow) {
+          markTabUnpaused(state, tabId);
+          pause(tabId);
+        }
       } else {
         if (!isAudibleNow) {
-          state.pendingAuthorized.add(tabId);
+          authorizePendingTab(state, tabId);
         }
         play(tabId, true);
         if (isAudibleNow) {
@@ -2140,7 +2016,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     } else if (
       !changeInfo.mutedInfo.muted &&
       !hasProperty(changeInfo, 'audible') &&
-      !state.media.has(tabId) &&
+      !isAudibleMedia(state, tabId) &&
       (tab.audible || state.audiblePiP.has(tabId))
     ) {
       await applyAudibleChange(
@@ -2164,7 +2040,7 @@ function denyPlay(tab, userActivation = false) {
   if (tab.id === state.activeTab) return false;
   if (tab.id === state.lastPlaying) return false;
   if (tab.id === state.mediaPlaying) return false;
-  if (state.pendingAuthorized.has(tab.id)) return false;
+  if (isPendingAuthorized(state, tab.id)) return false;
   if (hasProperty(options, 'allowactive') && tab.active) return false;
   return true;
 }
@@ -2194,23 +2070,49 @@ async function pauseOther(
   allowbg = false,
   auto = true
 ) {
-  const trackedIds = new Set([...state.media, ...state.pendingMedia]);
-  const tasks = [...trackedIds].map(async (id) => {
-    // Only for tabs that have had media.
-    if (await denyPause(id, exclude, skipLast, allowbg, auto)) return;
-    if (auto && id === state.mediaPlaying) return;
-    await pause(id);
-  });
+  const noPerm = hasProperty(options, 'nopermission');
+  const muteOnPause = hasProperty(options, 'muteonpause');
+  const initialPlaying = state.mediaPlaying;
+  const tasks = [];
+  for (const [id, entry] of state.tabs) {
+    if (entry.phase !== 'audible' && entry.phase !== 'pending') continue;
+    if (auto && id === exclude) continue;
+    if (
+      !noPerm &&
+      entry.pausedByUs &&
+      !entry.authorized &&
+      !(muteOnPause && entry.phase === 'audible' && !entry.selfMuted)
+    ) {
+      continue;
+    }
+    tasks.push(
+      (async () => {
+        if (await denyPause(id, exclude, skipLast, allowbg, auto)) return;
+        if (
+          auto &&
+          state.mediaPlaying !== initialPlaying &&
+          id === state.mediaPlaying
+        ) {
+          return;
+        }
+        await pause(id);
+      })()
+    );
+  }
   // Expand scope of pause to otherTabs if discarding is enabled.
-  if (
-    hasProperty(options, 'nopermission') &&
-    !hasProperty(options, 'ignoreother')
-  ) {
+  if (noPerm && !hasProperty(options, 'ignoreother')) {
     for (const id of state.otherTabs) {
+      if (auto && id === exclude) continue;
       tasks.push(
         (async () => {
           if (await denyPause(id, exclude, skipLast, allowbg, auto)) return;
-          if (auto && id === state.mediaPlaying) return;
+          if (
+            auto &&
+            state.mediaPlaying !== initialPlaying &&
+            id === state.mediaPlaying
+          ) {
+            return;
+          }
           await pause(id);
         })()
       );
@@ -2220,16 +2122,9 @@ async function pauseOther(
 }
 
 async function Broadcast(message) {
-  const targets = new Set([
-    ...state.media,
-    ...state.pendingMedia,
-    ...(state.activeTab !== null && state.mutedTabs.has(state.activeTab)
-      ? [state.activeTab]
-      : [])
-  ]);
-  targets.forEach((id) => {
+  for (const id of getBroadcastTargets(state)) {
     send(id, message);
-  });
+  }
 }
 
 async function sendRaw(id, message, body = '') {
@@ -2603,23 +2498,27 @@ async function syncSingleTabDocuments(
 async function cleanupDisabledSubframeState(tab, isTopFrame = false) {
   const tabId = tab.id;
   let changed = false;
-  if (state.micTabs.has(tabId) && (await send(tabId, 'hasMic')) !== 'true') {
+  const micSeqSnap = getMicEventSeq(tabId);
+  if (
+    state.micTabs.has(tabId) &&
+    (await send(tabId, 'hasMic')) !== 'true' &&
+    getMicEventSeq(tabId) === micSeqSnap
+  ) {
     await onMicStop(tabId, tab);
     changed = true;
   }
+  const mediaSeqSnap = getTabEventSeq(tabId);
   if (
-    (state.media.has(tabId) ||
-      state.pendingMedia.has(tabId) ||
-      state.mutedTabs.has(tabId) ||
-      state.mutedMedia.has(tabId) ||
+    (state.tabs.has(tabId) ||
       pendingWebAudio.has(tabId) ||
       (isTopFrame && state.backgroundaudio.has(tabId))) &&
-    (await send(tabId, 'isplaying')) !== 'true'
+    (await send(tabId, 'isplaying')) !== 'true' &&
+    getTabEventSeq(tabId) === mediaSeqSnap
   ) {
     // Security: Never let a disabled child subframe unmute a muteonpause-muted tab.
-    const hadMutedMedia = state.mutedMedia.delete(tabId);
+    const {hadSelfMuted} = clearTabMuteFlags(state, tabId);
     const unmutedSelf =
-      isTopFrame && hasProperty(options, 'muteonpause') && hadMutedMedia;
+      isTopFrame && hasProperty(options, 'muteonpause') && hadSelfMuted;
     if (unmutedSelf) {
       setTabMuted(tabId, false);
     }
@@ -2821,7 +2720,7 @@ async function syncExtensionScripts({
           !reattached &&
           hasProperty(options, 'webaudio') &&
           (tab.audible || state.audiblePiP.has(tab.id)) &&
-          !state.media.has(tab.id)
+          !isAudibleMedia(state, tab.id)
         ) {
           const webAudioBody = hasProperty(options, 'ignoreshort')
             ? 'ignoreshort'
@@ -2908,8 +2807,12 @@ function handlePermissionsRemoved() {
 function resumeFromLock() {
   if (!state.locked) return;
   state.locked = false;
-  const {tabId, force} = getStoredPreferred();
-  resumeFromHold(tabId, force);
+  const {tabId, force} = getStoredPreferred(state);
+  resumePlayback({
+    preferredTab: tabId,
+    forcePreferred: force,
+    fromHold: true
+  });
   save();
 }
 

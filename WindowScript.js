@@ -29,6 +29,26 @@
   const dispatchEvent = window.EventTarget.prototype.dispatchEvent;
   const NativeMouseEvent = window.MouseEvent;
 
+  const NativeElement = window.Element;
+  const attachShadow = NativeElement?.prototype?.attachShadow;
+  if (attachShadow) {
+    NativeElement.prototype.attachShadow = function () {
+      const shadowRoot = attachShadow.apply(this, arguments);
+      try {
+        // Pass the host element (never the ShadowRoot itself) so closed ShadowRoots cannot leak to page listeners.
+        dispatchEvent.call(
+          window,
+          new NativeMouseEvent('autopauseextension-shadow', {
+            relatedTarget: this
+          })
+        );
+      } catch {
+        // Extension errors should not affect the API.
+      }
+      return shadowRoot;
+    };
+  }
+
   NativeMediaElement.prototype.play = function () {
     try {
       pausedGetter?.call(this);

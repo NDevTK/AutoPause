@@ -16,6 +16,8 @@
 
   var Targets = new WeakSet();
 
+  var NoShadowElements = new WeakSet();
+
   var Elements = new Map();
 
   var MicTracks = new Map();
@@ -29,6 +31,50 @@
   var DisabledDetached = new Set();
 
   var getRootNode = Node.prototype.getRootNode;
+
+  var localNameGetter = window.Element
+    ? Object.getOwnPropertyDescriptor(Element.prototype, 'localName')?.get
+    : null;
+  var hasNativeShadowGetter =
+    typeof window.Element !== 'undefined' &&
+    'openOrClosedShadowRoot' in Element.prototype;
+  var isUnsupportedMainWorld =
+    location.protocol === 'https:' &&
+    (location.hostname === 'netflix.com' ||
+      location.hostname?.endsWith('.netflix.com'));
+  var SHADOW_HOST_TAGS = new Set([
+    'article',
+    'aside',
+    'blockquote',
+    'body',
+    'div',
+    'footer',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'header',
+    'main',
+    'nav',
+    'p',
+    'section',
+    'span'
+  ]);
+
+  function canHostShadow(e) {
+    if (!localNameGetter) return true;
+    try {
+      const tag = localNameGetter.call(e);
+      return (
+        typeof tag === 'string' &&
+        (SHADOW_HOST_TAGS.has(tag) || tag.includes('-'))
+      );
+    } catch {
+      return false;
+    }
+  }
 
   var messageDataGetter = window.MessageEvent
     ? Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data')?.get
@@ -116,6 +162,14 @@
           event.window.addEventListener(
             'autopauseextension-media',
             onMediaHandoff,
+            {
+              capture: true,
+              passive: true
+            }
+          );
+          event.window.addEventListener(
+            'autopauseextension-shadow',
+            onShadowHandoff,
             {
               capture: true,
               passive: true
@@ -972,7 +1026,31 @@
     if (changed && !isPlaying()) send('pause', '', undefined, false);
   }
 
+  function onShadowHandoff(event) {
+    if (isDocumentPiP()) return;
+    const host = relatedTargetGetter?.call(event);
+    if (!host || !canHostShadow(host)) return;
+    event.stopImmediatePropagation();
+    NoShadowElements.delete(host);
+    const shadowDOM = shadow(host);
+    if (shadowDOM === null) return;
+    addListener(shadowDOM);
+    if (!disabled) {
+      for (const m of shadowDOM.querySelectorAll('audio, video')) {
+        if (!isPaused(m) && validMedia(m)) {
+          addMedia(m);
+          onPlay(m, navigator.userActivation.isActive);
+        }
+      }
+    }
+  }
+
   window.addEventListener('autopauseextension-media', onMediaHandoff, {
+    capture: true,
+    passive: true
+  });
+
+  window.addEventListener('autopauseextension-shadow', onShadowHandoff, {
     capture: true,
     passive: true
   });
@@ -1178,6 +1256,11 @@
     )
       checkShadow(documentPictureInPicture.window.document, onDiscovered);
     for (const e of DOM.querySelectorAll('*')) {
+      if (NoShadowElements.has(e)) continue;
+      if (!canHostShadow(e)) {
+        NoShadowElements.add(e);
+        continue;
+      }
       let shadowDOM = shadow(e);
       if (shadowDOM !== null) {
         checkShadow(shadowDOM, onDiscovered);
@@ -1189,6 +1272,8 @@
             if (isNew && onDiscovered) onDiscovered(m);
           }
         }
+      } else if (!isUnsupportedMainWorld) {
+        NoShadowElements.add(e);
       }
     }
   }
@@ -1275,11 +1360,9 @@
 
   function shadow(e) {
     try {
-      if ('openOrClosedShadowRoot' in e) {
-        return e.openOrClosedShadowRoot;
-      } else {
-        return chrome.dom.openOrClosedShadowRoot(e);
-      }
+      return hasNativeShadowGetter
+        ? e.openOrClosedShadowRoot
+        : chrome.dom.openOrClosedShadowRoot(e);
     } catch {
       return null;
     }

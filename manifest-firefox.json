@@ -74,7 +74,8 @@
   "icons": {"48": "icon48.png"},
   "browser_specific_settings": {
     "gecko": {
-      "id": "automute@ndevtk"
+      "id": "automute@ndevtk",
+      "strict_min_version": "153.0"
     }
   },
   "action": {
@@ -83,13 +84,12 @@
   },
   "options_ui": {
     "page": "options.html",
-    "open_in_tab": false,
-    "browser_style": false
+    "open_in_tab": false
   },
   "developer": {
     "name": "NDevTK",
     "url": "https://github.com/NDevTK/AutoPause"
   },
-  "optional_permissions": ["<all_urls>"],
+  "optional_host_permissions": ["<all_urls>"],
   "manifest_version": 3
 }

@@ -5,6 +5,15 @@
   if (window.autoPauseContentInjected) return false;
   window.autoPauseContentInjected = true;
 
+  if (
+    window === window.top &&
+    !window.opener &&
+    location.protocol === 'about:'
+  ) {
+    window.autoPauseContentState = 3;
+    return false;
+  }
+
   var Targets = new WeakSet();
 
   var Elements = new Map();
@@ -17,14 +26,48 @@
 
   var AudioContexts = new Map();
 
+  var DisabledDetached = new Set();
+
+  var getRootNode = Node.prototype.getRootNode;
+
   var messageDataGetter = window.MessageEvent
     ? Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data')?.get
     : null;
   var dispatchEventFn = EventTarget.prototype.dispatchEvent;
 
-  var isStandaloneBlank =
-    window === window.top && !window.opener && location.protocol === 'about:';
-  var disabled = isStandaloneBlank;
+  var disabled = false;
+  window.autoPauseContentState = 1;
+
+  function disableSelf() {
+    if (disabled) return;
+    disabled = true;
+    window.autoPauseContentState = 2;
+    DisabledDetached.clear();
+    Elements.forEach((data, e) => {
+      if (
+        !pruneDead(e) &&
+        !e.paused &&
+        !data.wasPlaying &&
+        getRootNode.call(e) !== e.ownerDocument
+      ) {
+        DisabledDetached.add(e);
+        const drop = () => DisabledDetached.delete(e);
+        e.addEventListener('pause', drop, {once: true, passive: true});
+        e.addEventListener('emptied', drop, {once: true, passive: true});
+      }
+    });
+    resume(false);
+    Elements.forEach((data) => {
+      try {
+        data.controller?.abort();
+      } catch {}
+    });
+    Elements.clear();
+    hasMic = false;
+    AudioContexts.forEach((data) => {
+      data.active = false;
+    });
+  }
 
   function randomPiPToken() {
     const bytes = new Uint8Array(16);
@@ -128,25 +171,17 @@
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'disable') {
-      if (!disabled) {
-        disabled = true;
-        resume(false);
-        Elements.forEach((data) => {
-          try {
-            data.controller?.abort();
-          } catch {}
-        });
-        Elements.clear();
-        hasMic = false;
-        AudioContexts.forEach((data) => {
-          data.active = false;
-        });
-      }
+      disableSelf();
+      return;
+    }
+    if (message.type === 'ping') {
+      if (!disabled) send('pong', '', undefined, false);
       return;
     }
     if (disabled) {
-      if (message.type !== 'enable' || isStandaloneBlank) return;
+      if (message.type !== 'enable') return;
       disabled = false;
+      window.autoPauseContentState = 1;
       sendResponse('true');
     } else if (message.type === 'enable') {
       return;
@@ -228,6 +263,12 @@
         break;
       case 'enable':
       case 'new': {
+        if (DisabledDetached.size > 0) {
+          for (const e of DisabledDetached) {
+            if (!isPaused(e) && validMedia(e)) addMedia(e);
+          }
+          DisabledDetached.clear();
+        }
         checkShadow(document, false);
         checkDOM(document, false);
         Elements.forEach((data, e) => {
@@ -250,8 +291,9 @@
 
   function isPlaying() {
     checkShadow();
-    const audibleElements = [...Elements].filter((e, data) => !isMuted(e[0]));
-    if (audibleElements.length !== 0) return true;
+    for (const [e] of Elements) {
+      if (!e.paused && !isMuted(e)) return true;
+    }
     for (const [ctx, data] of AudioContexts) {
       if (pruneDeadAudioCtx(ctx)) continue;
       if (
@@ -334,7 +376,10 @@
 
   function onPlay(e) {
     let data = Elements.get(e);
-    if (isMuted(e)) {
+    if (!data || isPaused(e)) return;
+    const muted = isMuted(e);
+    data.lastMuted = muted;
+    if (muted) {
       send('playMuted');
       return;
     }
@@ -345,11 +390,15 @@
       const sendOnce = () => {
         if (sent) return;
         sent = true;
-        if (!isPaused(e) && !isMuted(e)) {
+        if (Elements.get(e) === data && !isPaused(e) && !isMuted(e)) {
+          data.lastMuted = false;
           send('play', data.id, e.duration);
         }
       };
-      e.addEventListener('durationchange', sendOnce, {once: true});
+      e.addEventListener('durationchange', sendOnce, {
+        once: true,
+        signal: data.controller.signal
+      });
       setTimeout(sendOnce, 500);
       return;
     }
@@ -493,6 +542,8 @@
         if (disabled) return;
         if (validMedia(event.srcElement)) {
           addMedia(event.srcElement);
+          const data = Elements.get(event.srcElement);
+          if (data) data.pauseSeq++;
           onPlay(event.srcElement);
         }
       },
@@ -526,16 +577,48 @@
     }
 
     let controller = new AbortController();
-    Elements.set(src, {id: mediaID, controller});
+    let data = {
+      id: mediaID,
+      controller,
+      lastMuted: isMuted(src),
+      volumeSeq: 0,
+      pauseSeq: 0,
+      internalVolumeChanges: 0,
+      internalRateChanges: 0
+    };
+    Elements.set(src, data);
 
     src.addEventListener(
       'volumechange',
       async (event) => {
         if (disabled) return;
-        if (validMedia(event.srcElement) && !isPaused(event.srcElement)) {
-          if (isMuted(event.srcElement)) await sleep(200);
-          if (!disabled) onPlay(event.srcElement);
+        const target = event.srcElement;
+        if (data.internalVolumeChanges > 0) {
+          data.internalVolumeChanges--;
+          event.stopImmediatePropagation();
+          return;
         }
+        if (
+          Elements.get(target) !== data ||
+          !validMedia(target) ||
+          isPaused(target)
+        )
+          return;
+        const muted = isMuted(target);
+        if (muted === data.lastMuted) return;
+        const seq = ++data.volumeSeq;
+        if (muted) {
+          await sleep(200);
+          if (
+            disabled ||
+            seq !== data.volumeSeq ||
+            Elements.get(target) !== data ||
+            !validMedia(target) ||
+            isPaused(target)
+          )
+            return;
+        }
+        onPlay(target);
       },
       {
         signal: controller.signal,
@@ -544,47 +627,35 @@
       }
     );
 
-    src.addEventListener(
-      'pause',
-      (event) => {
-        if (disabled) return;
-        let src = event.srcElement;
-        onPause(src, controller);
-      },
-      {
-        signal: controller.signal,
-        capture: true,
-        passive: true
-      }
-    );
+    const handlePauseEvent = (event) => {
+      if (disabled) return;
+      onPause(event.srcElement, data);
+    };
 
-    src.addEventListener(
-      'abort',
-      (event) => {
-        if (disabled) return;
-        onPause(event.srcElement, controller);
-      },
-      {
+    for (const type of ['pause', 'abort', 'emptied']) {
+      src.addEventListener(type, handlePauseEvent, {
         signal: controller.signal,
         capture: true,
         passive: true
-      }
-    );
+      });
+    }
 
     // Don't tell the media, please.
     src.addEventListener(
       'ratechange',
       function (event) {
         if (disabled) return;
-        if (validMedia(event.srcElement)) {
-          let data = Elements.has(event.srcElement)
-            ? Elements.get(event.srcElement)
-            : {};
-          if (event.srcElement.playbackRate === 0 && data.wasPlaying) {
-            event.stopPropagation();
+        const target = event.srcElement;
+        if (validMedia(target)) {
+          if (
+            data.internalRateChanges > 0 ||
+            (target.playbackRate === 0 && data.wasPlaying)
+          ) {
+            if (data.internalRateChanges > 0) data.internalRateChanges--;
+            event.stopImmediatePropagation();
           }
-          if (!isPaused(event.srcElement)) {
-            onPlay(event.srcElement);
+          if (!isPaused(target)) {
+            onPlay(target);
           }
         }
       },
@@ -774,24 +845,40 @@
     passive: true
   });
 
-  async function onPause(src, controller) {
+  async function onPause(src, data) {
+    const seq = ++data.pauseSeq;
     await sleep(200);
-    if (validMedia(src) && src.paused) {
-      controller.abort();
-      normalPlayback(src);
-      Elements.delete(src);
-      // Check if all elements have paused.
-      if (!isPlaying()) {
-        send('pause');
-      }
+    if (
+      disabled ||
+      seq !== data.pauseSeq ||
+      Elements.get(src) !== data ||
+      !validMedia(src) ||
+      !src.paused
+    )
+      return;
+    data.controller.abort();
+    normalPlayback(src);
+    Elements.delete(src);
+    // Check if all elements have paused.
+    if (!isPlaying()) {
+      send('pause');
     }
   }
 
   function normalPlayback(src) {
-    let data = Elements.has(src) ? Elements.get(src) : {};
-    if (data.wasPlaying) {
-      src.volume = data.wasVolume;
-      src.playbackRate = data.wasPlaybackRate;
+    let data = Elements.get(src);
+    if (data?.wasPlaying) {
+      const active = !data.controller.signal.aborted;
+      if (src.volume !== data.wasVolume) {
+        if (active)
+          data.internalVolumeChanges = (data.internalVolumeChanges || 0) + 1;
+        src.volume = data.wasVolume;
+      }
+      if (src.playbackRate !== data.wasPlaybackRate) {
+        if (active)
+          data.internalRateChanges = (data.internalRateChanges || 0) + 1;
+        src.playbackRate = data.wasPlaybackRate;
+      }
       data.wasPlaying = false;
     }
   }
@@ -802,10 +889,16 @@
       data.wasVolume = e.volume;
       data.wasPlaybackRate = e.playbackRate;
     }
-    // Rate change event will stopPropagation.
+    // Rate and volume change events will stopImmediatePropagation.
     data.wasPlaying = true;
-    e.playbackRate = 0;
-    e.volume = 0;
+    if (e.playbackRate !== 0) {
+      data.internalRateChanges = (data.internalRateChanges || 0) + 1;
+      e.playbackRate = 0;
+    }
+    if (e.volume !== 0) {
+      data.internalVolumeChanges = (data.internalVolumeChanges || 0) + 1;
+      e.volume = 0;
+    }
     Elements.set(e, data);
   }
 
@@ -823,7 +916,7 @@
           .catch(() => {})
           .finally(() => {
             setTimeout(() => {
-              data.suspending--;
+              if (data.suspending > 0) data.suspending--;
             }, 0);
           });
       }
@@ -842,9 +935,13 @@
       data.wasPlaying = false;
       if (shouldPlay === false) {
         data.active = false;
-        try {
-          ctx.dispatchEvent(new Event('statechange'));
-        } catch {}
+        const wasSuspending = data.suspending > 0;
+        data.suspending = 0;
+        if (!wasSuspending || getAudioCtxState(ctx, data.win) === 'suspended') {
+          try {
+            dispatchEventFn.call(ctx, new data.win.Event('statechange'));
+          } catch {}
+        }
         return;
       }
       Promise.resolve(audioCtxResume?.call(ctx)).catch(() => {});
@@ -905,7 +1002,7 @@
           : navigator.userActivation.isActive
     };
     if (duration !== undefined) msg.duration = duration;
-    chrome.runtime.sendMessage(msg);
+    chrome.runtime.sendMessage(msg)?.catch?.(() => {});
   }
 
   window.addEventListener(
@@ -917,7 +1014,14 @@
         MicTracks.clear();
         send('micStop');
       }
-      send('pause');
+      let hasActiveAudioCtx = false;
+      for (const [, data] of AudioContexts) {
+        if (data.active || data.wasPlaying) {
+          hasActiveAudioCtx = true;
+          break;
+        }
+      }
+      if (Elements.size > 0 || hasActiveAudioCtx) send('pause');
     },
     {
       passive: true
@@ -937,7 +1041,7 @@
     if (disabled || isDocumentPiP()) return;
     if (!visiblePopup()) {
       checkShadow();
-      send('hidden');
+      if (Elements.size > 0) send('hidden');
     }
   }
 
@@ -945,10 +1049,6 @@
     capture: true,
     passive: true
   });
-
-  function hasProperty(value, key) {
-    return Object.prototype.hasOwnProperty.call(value, key);
-  }
 
   function shadow(e) {
     try {

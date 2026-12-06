@@ -1,6 +1,7 @@
 /* global chrome */
 import {
   formatMatchPattern,
+  matchesUrlPattern,
   normalizeMatchPattern,
   suggestOriginPattern
 } from './match-pattern.js';
@@ -70,12 +71,15 @@ var micStatusEl = document.getElementById('micstatus');
 var audioStatusEl = document.getElementById('audiostatus');
 var goToAudibleBtn = document.getElementById('gotoaudible');
 var pendingSuggestionAction = null;
+var pendingAllowedFocusIndex = null;
 var excludeList = [];
 var audibleTabs = [];
 var currentSitePattern = null;
 var currentSiteHost = null;
 var currentSiteUrl = null;
 var currentSiteIsFile = false;
+var currentSiteHasPerm = false;
+var sitePermCheckSeq = 0;
 var currentTab = null;
 var permissionsTouchedByUser = false;
 var syncHydrated = false;
@@ -162,6 +166,19 @@ const common = new Map([
   ['instagram', 'https://www.instagram.com/*'],
   ['tiktok', 'https://www.tiktok.com/*'],
   ['facebook', 'https://www.facebook.com/*']
+]);
+
+const commonDomains = new Map([
+  ['youtube.com', 'https://www.youtube.com/*'],
+  ['netflix.com', 'https://*.netflix.com/*'],
+  ['twitch.tv', 'https://www.twitch.tv/*'],
+  ['pandora.com', 'https://*.pandora.com/*'],
+  ['zoom.us', 'https://*.zoom.us/*'],
+  ['messenger.com', 'https://www.messenger.com/*'],
+  ['reddit.com', 'https://*.reddit.com/*'],
+  ['instagram.com', 'https://www.instagram.com/*'],
+  ['tiktok.com', 'https://www.tiktok.com/*'],
+  ['facebook.com', 'https://www.facebook.com/*']
 ]);
 
 function syncAddButtonStates() {
@@ -397,10 +414,12 @@ function renderAllowedChips(focusIndex = null) {
       allowedChips.appendChild(
         createChipElement(pattern, index, (target, idx, viaKeyboard) => {
           permissionsTouchedByUser = true;
-          chrome.permissions.remove({origins: [target]}, () => {
+          pendingAllowedFocusIndex = viaKeyboard ? idx : null;
+          chrome.permissions.remove({origins: [target]}, (removed) => {
             void chrome.runtime.lastError;
-            getPermissions(viaKeyboard ? idx : null);
-            refreshCurrentTab();
+            if (!removed) {
+              pendingAllowedFocusIndex = null;
+            }
           });
         })
       );
@@ -448,7 +467,8 @@ function parseSiteTokens(rawValue) {
   let allSuggestible = true;
 
   for (const token of rawTokens) {
-    const mapped = common.get(token.toLowerCase()) ?? token;
+    const lower = token.toLowerCase();
+    const mapped = common.get(lower) ?? commonDomains.get(lower) ?? token;
     const normalized = normalizeSitePattern(mapped);
     if (normalized !== null) {
       if (!valid.includes(normalized)) valid.push(normalized);
@@ -497,8 +517,6 @@ function requestAllowedOrigins(patterns, clearInput = false) {
         syncAddButtonStates();
         clearPermissionError();
       }
-      getPermissions();
-      refreshCurrentTab();
     }
   );
 }
@@ -626,8 +644,6 @@ document.getElementById('revokeaccess')?.addEventListener('click', () => {
   if (!currentSitePattern) return;
   chrome.permissions.remove({origins: [currentSitePattern]}, () => {
     void chrome.runtime.lastError;
-    getPermissions();
-    refreshCurrentTab();
   });
 });
 
@@ -636,91 +652,100 @@ chrome.permissions.onAdded.addListener(() => {
   refreshCurrentTab();
 });
 chrome.permissions.onRemoved.addListener(() => {
-  getPermissions();
+  const focusIdx = pendingAllowedFocusIndex;
+  pendingAllowedFocusIndex = null;
+  getPermissions(focusIdx);
   refreshCurrentTab();
 });
 
-function syncSiteExcludeCheckbox() {
-  if (!currentSitePattern) return;
-  const siteExclude = document.getElementById('siteexclude');
-  if (siteExclude) {
-    siteExclude.checked = excludeList.includes(currentSitePattern);
-  }
-}
-
-function hasBroaderPermissionForUrl(url, exactPattern) {
-  const urlHost = url.hostname.replace(/\.+$/, '');
-  for (const perm of permissions) {
-    if (perm === exactPattern) continue;
-    if (perm === '<all_urls>') return true;
-    const schemeSep = perm.indexOf('://');
-    if (schemeSep === -1 || !perm.endsWith('/*')) continue;
-    const scheme = perm.slice(0, schemeSep).toLowerCase();
-    if (
-      scheme === '*'
-        ? url.protocol !== 'http:' && url.protocol !== 'https:'
-        : `${scheme}:` !== url.protocol
-    ) {
-      continue;
-    }
-    const authority = perm.slice(schemeSep + 3, -2);
-    let rawHost = authority;
-    let port = null;
-    if (authority.startsWith('[')) {
-      const closeIdx = authority.indexOf(']');
-      if (closeIdx === -1) continue;
-      rawHost = authority.slice(0, closeIdx + 1);
-      if (authority.length > closeIdx + 1) {
-        port = authority.slice(closeIdx + 2);
+const siteExcludeEl = document.getElementById('siteexclude');
+if (siteExcludeEl) {
+  siteExcludeEl.addEventListener('click', () => {
+    if (!currentSitePattern) return;
+    if (siteExcludeEl.checked) {
+      if (!excludeList.includes(currentSitePattern)) {
+        excludeList = excludeList.concat(currentSitePattern);
       }
     } else {
-      const colonIdx = authority.indexOf(':');
-      if (colonIdx !== -1) {
-        rawHost = authority.slice(0, colonIdx);
-        port = authority.slice(colonIdx + 1);
-      }
+      excludeList = excludeList.filter((p) => p !== currentSitePattern);
     }
-    if (port !== null && port !== '*') {
-      const effectivePort =
-        url.port || (url.protocol === 'https:' ? '443' : '80');
-      if (port !== effectivePort) continue;
-    }
-    const normHost = rawHost.toLowerCase();
-    if (normHost === '*') return true;
-    if (normHost.startsWith('*.')) {
-      const base = normHost.slice(2);
-      if (urlHost === base || urlHost.endsWith(`.${base}`)) {
-        return true;
-      }
-    } else if (normHost === urlHost) {
-      return true;
-    }
+    renderExcludeChips();
+    syncSiteExcludeCheckbox();
+    syncTabContext();
+    chrome.storage.sync.set({exclude: excludeList});
+  });
+}
+
+function hasBroaderExcludeForUrl(url, exactPattern) {
+  for (const pattern of excludeList) {
+    if (pattern === exactPattern) continue;
+    if (matchesUrlPattern(url, pattern)) return true;
   }
   return false;
 }
 
-function getCurrentSiteAccess() {
-  if (currentSiteIsFile) {
-    const hasExactPerm = permissions.includes('file:///*');
-    const coveredByBroader = permissions.includes('<all_urls>');
-    return {
-      hasExactPerm,
-      coveredByBroader,
-      hasHostAccess: hasExactPerm || coveredByBroader
-    };
+function updateCurrentSitePermission(onUpdated) {
+  const seq = ++sitePermCheckSeq;
+  if (!currentSitePattern || !permissionsHydrated || permissions.length === 0) {
+    currentSiteHasPerm = false;
+    onUpdated?.();
+    return;
   }
+  const targetPattern = currentSitePattern;
+  chrome.permissions.contains({origins: [targetPattern]}, (granted) => {
+    void chrome.runtime.lastError;
+    if (seq !== sitePermCheckSeq || currentSitePattern !== targetPattern) {
+      return;
+    }
+    currentSiteHasPerm = Boolean(granted);
+    if (onUpdated) {
+      onUpdated();
+    } else {
+      syncRequestAccessVisibility();
+      syncTabContext();
+    }
+  });
+}
+
+function getCurrentSiteAccess() {
+  const hasHostAccess = currentSiteHasPerm;
   const hasExactPerm = Boolean(
-    currentSitePattern && permissions.includes(currentSitePattern)
+    hasHostAccess &&
+    currentSitePattern &&
+    permissions.includes(currentSitePattern)
   );
-  const coveredByBroader = Boolean(
-    currentSiteUrl &&
-    hasBroaderPermissionForUrl(currentSiteUrl, currentSitePattern)
-  );
+  const coveredByBroader =
+    hasHostAccess && (!hasExactPerm || permissions.includes('<all_urls>'));
   return {
     hasExactPerm,
     coveredByBroader,
-    hasHostAccess: hasExactPerm || coveredByBroader
+    hasHostAccess
   };
+}
+
+function getCurrentSiteExclusion() {
+  const hasExactExclude = Boolean(
+    currentSitePattern && excludeList.includes(currentSitePattern)
+  );
+  const coveredByBroaderExclude = currentSiteIsFile
+    ? excludeList.includes('<all_urls>')
+    : Boolean(
+        currentSiteUrl &&
+        hasBroaderExcludeForUrl(currentSiteUrl, currentSitePattern)
+      );
+  return {
+    hasExactExclude,
+    coveredByBroaderExclude,
+    isExcluded: hasExactExclude || coveredByBroaderExclude
+  };
+}
+
+function syncSiteExcludeCheckbox() {
+  const siteExclude = document.getElementById('siteexclude');
+  if (!siteExclude || !currentSitePattern) return;
+  const {hasExactExclude, coveredByBroaderExclude} = getCurrentSiteExclusion();
+  siteExclude.checked = hasExactExclude || coveredByBroaderExclude;
+  siteExclude.disabled = coveredByBroaderExclude && !hasExactExclude;
 }
 
 function syncRequestAccessVisibility() {
@@ -733,6 +758,7 @@ function syncRequestAccessVisibility() {
   const hasAllUrls = permissions.includes('<all_urls>');
   const {hasExactPerm, coveredByBroader, hasHostAccess} =
     getCurrentSiteAccess();
+  const {isExcluded} = getCurrentSiteExclusion();
   const showRequest = Boolean(
     permissionsHydrated &&
     currentTab &&
@@ -747,9 +773,6 @@ function syncRequestAccessVisibility() {
     !showRequest &&
     !noPermMode &&
     !hasAllUrls
-  );
-  const isExcluded = Boolean(
-    currentSitePattern && excludeList.includes(currentSitePattern)
   );
   const canRevokeDirectly = Boolean(
     permissionsHydrated &&
@@ -824,9 +847,7 @@ function syncTabContext() {
     setTabStatus('', '');
   } else if (currentSiteHost) {
     const {hasHostAccess} = getCurrentSiteAccess();
-    const isExcluded = currentSiteIsFile
-      ? excludeList.includes('file:///*')
-      : Boolean(currentSitePattern && excludeList.includes(currentSitePattern));
+    const {isExcluded} = getCurrentSiteExclusion();
     if (!hasHostAccess) {
       setTabStatus(`Not allowed on ${currentSiteHost}`, 'status-muted');
     } else if (isExcluded) {
@@ -923,12 +944,15 @@ function refreshCurrentTab() {
       currentSiteHost = null;
       currentSiteUrl = null;
       currentSiteIsFile = false;
+      currentSiteHasPerm = false;
       refreshAudibleTabs();
       syncRequestAccessVisibility();
       syncTabContext();
       return;
     }
 
+    const sameTabWithoutUrl =
+      currentTab?.id === tab.id && typeof tab.url !== 'string';
     currentTab = tab;
     const tabIgnore = document.getElementById('tabignore');
     const tabBackground = document.getElementById('tabbackground');
@@ -958,54 +982,62 @@ function refreshCurrentTab() {
       });
     };
 
-    currentSitePattern = null;
-    currentSiteHost = null;
-    currentSiteUrl = null;
-    currentSiteIsFile = false;
+    if (!sameTabWithoutUrl) {
+      currentSitePattern = null;
+      currentSiteHost = null;
+      currentSiteUrl = null;
+      currentSiteIsFile = false;
+      currentSiteHasPerm = false;
 
-    if (typeof tab.url === 'string' && /^https?:\/\//.test(tab.url)) {
-      let url = null;
-      try {
-        url = new URL(tab.url);
-      } catch {}
-      if (url) {
-        const siteInfo = getSitePermission(url);
-        const normalizedPattern = normalizeSitePattern(siteInfo.pattern);
-        if (normalizedPattern !== null) {
-          currentSiteUrl = url;
-          currentSitePattern = normalizedPattern;
-          currentSiteHost = url.hostname.replace(/\.+$/, '') || url.hostname;
-          const requestAccess = document.getElementById('requestaccess');
-          if (requestAccess) {
-            requestAccess.textContent = siteInfo.allowLabel;
-            requestAccess.title = siteInfo.allowLabel;
-          }
-          const siteExcludeLabel = document.getElementById('siteexcludelabel');
-          const siteExclude = document.getElementById('siteexclude');
-          siteExcludeLabel.textContent = siteInfo.excludeLabel;
-          syncSiteExcludeCheckbox();
-          siteExclude.onclick = () => {
-            if (siteExclude.checked) {
-              if (!excludeList.includes(currentSitePattern)) {
-                excludeList = excludeList.concat(currentSitePattern);
-              }
-            } else {
-              excludeList = excludeList.filter((p) => p !== currentSitePattern);
+      if (typeof tab.url === 'string' && /^https?:\/\//.test(tab.url)) {
+        let url = null;
+        try {
+          url = new URL(tab.url);
+        } catch {}
+        if (url) {
+          const siteInfo = getSitePermission(url);
+          const normalizedPattern = normalizeSitePattern(siteInfo.pattern);
+          if (normalizedPattern !== null) {
+            currentSiteUrl = url;
+            currentSitePattern = normalizedPattern;
+            currentSiteHost = url.hostname.replace(/\.+$/, '') || url.hostname;
+            const requestAccess = document.getElementById('requestaccess');
+            if (requestAccess) {
+              requestAccess.textContent = siteInfo.allowLabel;
+              requestAccess.title = siteInfo.allowLabel;
             }
-            renderExcludeChips();
-            syncTabContext();
-            chrome.storage.sync.set({exclude: excludeList});
-          };
+            const siteExcludeLabel =
+              document.getElementById('siteexcludelabel');
+            if (siteExcludeLabel) {
+              siteExcludeLabel.textContent = siteInfo.excludeLabel;
+            }
+          }
+        }
+      } else if (typeof tab.url === 'string' && tab.url.startsWith('file:')) {
+        try {
+          currentSiteUrl = new URL(tab.url);
+        } catch {}
+        currentSitePattern = 'file:///*';
+        currentSiteHost = 'local files';
+        currentSiteIsFile = true;
+        const requestAccess = document.getElementById('requestaccess');
+        if (requestAccess) {
+          requestAccess.textContent = 'Allow local files';
+          requestAccess.title = 'Allow local files';
+        }
+        const siteExcludeLabel = document.getElementById('siteexcludelabel');
+        if (siteExcludeLabel) {
+          siteExcludeLabel.textContent = 'Exclude local files';
         }
       }
-    } else if (typeof tab.url === 'string' && tab.url.startsWith('file:')) {
-      currentSiteHost = 'local files';
-      currentSiteIsFile = true;
     }
 
+    syncSiteExcludeCheckbox();
     refreshAudibleTabs();
-    syncRequestAccessVisibility();
-    syncTabContext();
+    updateCurrentSitePermission(() => {
+      syncRequestAccessVisibility();
+      syncTabContext();
+    });
   });
 }
 
@@ -1021,6 +1053,9 @@ function refreshCurrentTab() {
   chrome.storage.session.get('state', (result) => {
     if (typeof result.state === 'object' && result.state !== null) {
       sessionState = Object.assign(sessionState, result.state);
+      if (typeof sessionState.autoPauseWindow === 'number') {
+        refreshAudibleTabs();
+      }
       syncTabContext();
     }
     sessionHydrated = true;
@@ -1028,7 +1063,6 @@ function refreshCurrentTab() {
   });
 
   syncAddButtonStates();
-  refreshAudibleTabs();
   refreshCurrentTab();
 }
 
@@ -1122,8 +1156,10 @@ function getPermissions(focusIndex = null) {
   chrome.permissions.getAll((resp) => {
     permissions = Array.isArray(resp.origins) ? resp.origins : [];
     permissionsHydrated = true;
-    renderAllowedChips(focusIndex);
-    checkInitialHydration();
+    updateCurrentSitePermission(() => {
+      renderAllowedChips(focusIndex);
+      checkInitialHydration();
+    });
   });
 }
 

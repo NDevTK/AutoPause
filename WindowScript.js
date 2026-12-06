@@ -8,6 +8,13 @@
   if (window.autoPauseExtensionInjected) return;
   window.autoPauseExtensionInjected = true;
 
+  if (
+    window === window.top &&
+    !window.opener &&
+    window.location?.protocol === 'about:'
+  )
+    return;
+
   const NativeMediaElement = window.HTMLMediaElement;
   const play = NativeMediaElement.prototype.play;
   const pausedGetter = Object.getOwnPropertyDescriptor(

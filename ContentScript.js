@@ -175,8 +175,14 @@
       return;
     }
     if (message.type === 'ping') {
-      if (!disabled && typeof message.body === 'string') {
-        send('pong', message.body, undefined, false);
+      if (!disabled) send('pong', '', undefined, false);
+      return;
+    }
+    if (message.type === 'syncSubframe') {
+      if (window !== window.top && (disabled || message.body === true)) {
+        chrome.runtime
+          .sendMessage({type: 'subframeSync', body: disabled})
+          ?.catch?.(() => {});
       }
       return;
     }

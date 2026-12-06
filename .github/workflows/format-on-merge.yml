@@ -5,9 +5,14 @@ on:
     branches:
       - main
 
+concurrency:
+  group: format-on-merge
+  cancel-in-progress: false
+
 jobs:
   format:
     name: Apply Prettier Formatting
+    if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: write # Required to push changes
@@ -15,6 +20,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
+          ref: main
+          fetch-depth: 0
           # The token is automatically provided by GitHub Actions.
           # Using a token with write permissions to allow push.
           # For pushes from the same repository, GITHUB_TOKEN has write perm by default if job has contents:write
@@ -25,14 +32,16 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Run Prettier
+      - name: Sync latest main and run Prettier
         run: |
+          git fetch origin main
+          git reset --hard origin/main
           npx prettier@3 . --write --single-quote --no-bracket-spacing --bracket-same-line --trailing-comma none
-          git config --global user.email "sync@corp.google.com"
 
       - name: Configure git
         run: |
-          git config --global user.name "Prettier Bot"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Commit and push changes
         run: |
@@ -42,5 +51,5 @@ jobs:
             echo "No changes to commit."
           else
             git commit -m "style: apply Prettier formatting"
-            git push
+            git push origin HEAD:main
           fi

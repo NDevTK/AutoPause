@@ -84,6 +84,7 @@ var currentTab = null;
 var permissionsTouchedByUser = false;
 var syncHydrated = false;
 var sessionHydrated = false;
+var currentTabHydrated = false;
 var permissionsHydrated = false;
 
 const collapsibleSections = [
@@ -137,9 +138,13 @@ var sessionState = {
   ignoredTabs: [],
   backgroundaudio: [],
   micTabs: [],
+  pipOpeners: [],
   autoPauseWindow: null,
   manualPaused: false
 };
+var audibleRefreshSeq = 0;
+var pendingOptionWrites = 0;
+var pendingExcludeWrites = 0;
 
 const common = new Map([
   ['youtube', 'https://www.youtube.com/*'],
@@ -214,19 +219,49 @@ function syncLiveAudioBar() {
 }
 
 function refreshAudibleTabs() {
-  const query =
+  if (!sessionHydrated || !currentTabHydrated) return;
+  const seq = ++audibleRefreshSeq;
+  const pipMap = new Map(
+    Array.isArray(sessionState.pipOpeners) ? sessionState.pipOpeners : []
+  );
+  const windowLimit =
     typeof sessionState.autoPauseWindow === 'number'
-      ? {audible: true, windowId: sessionState.autoPauseWindow}
+      ? sessionState.autoPauseWindow
+      : null;
+  const query =
+    windowLimit !== null && pipMap.size === 0
+      ? {audible: true, windowId: windowLimit}
       : {audible: true};
-  chrome.tabs.query(query, (tabs) => {
+  chrome.tabs.query(query, async (tabs) => {
     void chrome.runtime.lastError;
-    const list = Array.isArray(tabs)
-      ? tabs.filter(
-          (t) =>
-            typeof t.id === 'number' &&
-            (currentTab ? t.id !== currentTab.id : !t.active)
-        )
-      : [];
+    if (seq !== audibleRefreshSeq) return;
+    const raw = Array.isArray(tabs) ? tabs : [];
+    const seenIds = new Set();
+    const list = [];
+    for (const t of raw) {
+      if (typeof t.id !== 'number') continue;
+      const openerId = pipMap.get(t.id);
+      let candidate = t;
+      if (openerId !== undefined) {
+        candidate = await new Promise((resolve) => {
+          chrome.tabs.get(openerId, (res) => {
+            void chrome.runtime.lastError;
+            resolve(res || null);
+          });
+        });
+        if (seq !== audibleRefreshSeq) return;
+        if (!candidate || typeof candidate.id !== 'number') continue;
+      }
+      if (windowLimit !== null && candidate.windowId !== windowLimit) {
+        continue;
+      }
+      if (seenIds.has(candidate.id)) continue;
+      if (currentTab ? candidate.id === currentTab.id : candidate.active) {
+        continue;
+      }
+      seenIds.add(candidate.id);
+      list.push(candidate);
+    }
     if (currentTab) {
       list.sort(
         (a, b) =>
@@ -268,8 +303,16 @@ chrome.tabs.onUpdated?.addListener((_tabId, changeInfo) => {
     refreshAudibleTabs();
   }
 });
-chrome.tabs.onRemoved?.addListener(() => {
-  refreshAudibleTabs();
+chrome.tabs.onRemoved?.addListener((tabId) => {
+  if (
+    audibleTabs.some((t) => t.id === tabId) ||
+    (Array.isArray(sessionState.pipOpeners) &&
+      sessionState.pipOpeners.some(
+        (pair) => pair?.[0] === tabId || pair?.[1] === tabId
+      ))
+  ) {
+    refreshAudibleTabs();
+  }
 });
 
 function checkInitialHydration() {
@@ -435,6 +478,26 @@ function renderAllowedChips(focusIndex = null) {
   restoreChipFocus(allowedChips, userinput, focusIndex);
 }
 
+function persistExcludeList() {
+  const snapshot = excludeList.slice();
+  pendingExcludeWrites++;
+  chrome.storage.sync.set({exclude: snapshot}, () => {
+    const hadError = Boolean(chrome.runtime.lastError);
+    pendingExcludeWrites--;
+    if (hadError && pendingExcludeWrites === 0) {
+      chrome.storage.sync.get('exclude', (res) => {
+        void chrome.runtime.lastError;
+        if (Array.isArray(res?.exclude)) {
+          excludeList = res.exclude;
+          renderExcludeChips();
+          syncSiteExcludeCheckbox();
+          syncTabContext();
+        }
+      });
+    }
+  });
+}
+
 function renderExcludeChips(focusIndex = null) {
   excludeChips.textContent = '';
   excludeChips.hidden = excludeList.length === 0;
@@ -446,7 +509,7 @@ function renderExcludeChips(focusIndex = null) {
         renderExcludeChips(viaKeyboard ? idx : null);
         syncSiteExcludeCheckbox();
         syncTabContext();
-        chrome.storage.sync.set({exclude: excludeList});
+        persistExcludeList();
       })
     );
   }
@@ -531,7 +594,7 @@ function addExcludedPatterns(patterns, clearInput = false) {
     }
   }
   if (changed) {
-    chrome.storage.sync.set({exclude: excludeList});
+    persistExcludeList();
     renderExcludeChips();
     syncSiteExcludeCheckbox();
     syncTabContext();
@@ -672,7 +735,7 @@ if (siteExcludeEl) {
     renderExcludeChips();
     syncSiteExcludeCheckbox();
     syncTabContext();
-    chrome.storage.sync.set({exclude: excludeList});
+    persistExcludeList();
   });
 }
 
@@ -875,6 +938,17 @@ chrome.storage.sync.get(['options', 'exclude'], (result) => {
   checkInitialHydration();
 });
 
+function samePairs(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.[0] !== b[i]?.[0] || a[i]?.[1] !== b[i]?.[1]) return false;
+  }
+  return true;
+}
+
 chrome.storage.onChanged.addListener((result, areaName) => {
   if (areaName === 'session') {
     if (
@@ -884,17 +958,22 @@ chrome.storage.onChanged.addListener((result, areaName) => {
       result.state.newValue !== null
     ) {
       const prevWindow = sessionState.autoPauseWindow;
+      const prevPipOpeners = sessionState.pipOpeners;
       sessionState = Object.assign(
         {
           ignoredTabs: [],
           backgroundaudio: [],
           micTabs: [],
+          pipOpeners: [],
           autoPauseWindow: null,
           manualPaused: false
         },
         result.state.newValue
       );
-      if (prevWindow !== sessionState.autoPauseWindow) {
+      if (
+        prevWindow !== sessionState.autoPauseWindow ||
+        !samePairs(prevPipOpeners, sessionState.pipOpeners)
+      ) {
         refreshAudibleTabs();
       }
       syncTabContext();
@@ -904,6 +983,7 @@ chrome.storage.onChanged.addListener((result, areaName) => {
   // Security: onChanged fires for every storage area, settings only live in sync.
   if (areaName !== 'sync') return;
   if (
+    pendingOptionWrites === 0 &&
     typeof result.options === 'object' &&
     result.options !== null &&
     typeof result.options.newValue === 'object' &&
@@ -913,6 +993,7 @@ chrome.storage.onChanged.addListener((result, areaName) => {
     applyChanges();
   }
   if (
+    pendingExcludeWrites === 0 &&
     typeof result.exclude === 'object' &&
     result.exclude !== null &&
     Array.isArray(result.exclude.newValue)
@@ -945,6 +1026,7 @@ function refreshCurrentTab() {
       currentSiteUrl = null;
       currentSiteIsFile = false;
       currentSiteHasPerm = false;
+      currentTabHydrated = true;
       refreshAudibleTabs();
       syncRequestAccessVisibility();
       syncTabContext();
@@ -1032,6 +1114,7 @@ function refreshCurrentTab() {
       }
     }
 
+    currentTabHydrated = true;
     syncSiteExcludeCheckbox();
     refreshAudibleTabs();
     updateCurrentSitePermission(() => {
@@ -1051,14 +1134,13 @@ function refreshCurrentTab() {
   };
 
   chrome.storage.session.get('state', (result) => {
-    if (typeof result.state === 'object' && result.state !== null) {
+    void chrome.runtime.lastError;
+    if (typeof result?.state === 'object' && result.state !== null) {
       sessionState = Object.assign(sessionState, result.state);
-      if (typeof sessionState.autoPauseWindow === 'number') {
-        refreshAudibleTabs();
-      }
       syncTabContext();
     }
     sessionHydrated = true;
+    refreshAudibleTabs();
     checkInitialHydration();
   });
 
@@ -1140,15 +1222,23 @@ function toggleOption(o) {
     options[o] = true;
   }
   applyChanges();
+  const snapshot = Object.assign({}, options);
+  pendingOptionWrites++;
   return new Promise((resolve) => {
-    chrome.storage.sync.set(
-      {
-        options
-      },
-      function (result) {
-        resolve(result);
+    chrome.storage.sync.set({options: snapshot}, function (result) {
+      const hadError = Boolean(chrome.runtime.lastError);
+      pendingOptionWrites--;
+      if (hadError && pendingOptionWrites === 0) {
+        chrome.storage.sync.get('options', (res) => {
+          void chrome.runtime.lastError;
+          if (typeof res?.options === 'object' && res.options !== null) {
+            options = res.options;
+            applyChanges();
+          }
+        });
       }
-    );
+      resolve(result);
+    });
   });
 }
 

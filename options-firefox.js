@@ -40,6 +40,9 @@ const namedSpecialKeys = new Map([
 ]);
 
 function extractMainShortcutKey(event) {
+  if (/^[a-zA-Z]$/.test(event.key)) {
+    return {key: event.key.toUpperCase(), standalone: false};
+  }
   const letterMatch = /^Key([A-Z])$/.exec(event.code);
   if (letterMatch) return {key: letterMatch[1], standalone: false};
   const digitMatch = /^Digit([0-9])$/.exec(event.code);

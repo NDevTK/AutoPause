@@ -22,22 +22,28 @@ function canonicalizePatternHost(host) {
     if (!stripped || stripped.startsWith('.') || stripped.includes('..')) {
       return null;
     }
-    if (stripped !== url.hostname) {
-      return new URL(`http://${stripped}`).hostname || null;
+    const canonical =
+      stripped !== url.hostname
+        ? new URL(`http://${stripped}`).hostname || null
+        : stripped;
+    if (
+      !canonical ||
+      !/^(?:\[[0-9a-f:.]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)$/i.test(canonical)
+    ) {
+      return null;
     }
-    return stripped;
+    return canonical;
   } catch {
     return null;
   }
 }
 
 export function isValidPatternPort(scheme, port) {
-  if (port === '*') return scheme !== 'file';
-  return (
-    (scheme === 'http' || scheme === 'https' || scheme === 'ftp') &&
-    /^(?:0|[1-9]\d{0,4})$/.test(port) &&
-    Number(port) <= 65535
-  );
+  if (scheme !== 'http' && scheme !== 'https' && scheme !== '*') {
+    return false;
+  }
+  if (port === '*') return true;
+  return /^[1-9]\d{0,4}$/.test(port) && Number(port) <= 65535;
 }
 
 export function normalizeMatchPattern(
@@ -110,10 +116,7 @@ export function normalizeMatchPattern(
   if (port !== null && !validatePort(scheme, port)) {
     return null;
   }
-  const portSuffix =
-    port !== null && port !== '*' && !isDefaultPort(scheme, port)
-      ? `:${port}`
-      : '';
+  const portSuffix = port !== null && port !== '*' ? `:${port}` : '';
 
   if (rawHost === '*') {
     return `${scheme}://*${portSuffix}/*`;
@@ -122,21 +125,13 @@ export function normalizeMatchPattern(
     const sub = rawHost.slice(2);
     if (sub.startsWith('[') || sub.includes('*')) return null;
     const canonSub = canonicalizePatternHost(sub);
-    return canonSub !== null
+    return canonSub !== null && !/^\d+\.\d+\.\d+\.\d+$/.test(canonSub)
       ? `${scheme}://*.${canonSub}${portSuffix}/*`
       : null;
   }
   if (rawHost.includes('*')) return null;
   const canonHost = canonicalizePatternHost(rawHost);
   return canonHost !== null ? `${scheme}://${canonHost}${portSuffix}/*` : null;
-}
-
-function isDefaultPort(scheme, port) {
-  return (
-    (scheme === 'http' && port === '80') ||
-    (scheme === 'https' && port === '443') ||
-    (scheme === 'ftp' && port === '21')
-  );
 }
 
 function stripPortFromAuthority(authority) {

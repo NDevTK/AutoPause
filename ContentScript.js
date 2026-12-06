@@ -178,14 +178,6 @@
       if (!disabled) send('pong', '', undefined, false);
       return;
     }
-    if (message.type === 'syncSubframe') {
-      if (window !== window.top && (disabled || message.body === true)) {
-        chrome.runtime
-          .sendMessage({type: 'subframeSync', body: disabled})
-          ?.catch?.(() => {});
-      }
-      return;
-    }
     if (disabled) {
       if (message.type !== 'enable') return;
       disabled = false;

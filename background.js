@@ -19,8 +19,6 @@ const pendingPiPTokens = new Map();
 const messageAllowList = new Set();
 let pongCheckPermissions = false;
 let pongCloseTimer = null;
-let subframeSyncOptional = false;
-let subframeSyncCloseTimer = null;
 const lastResumed = new Map();
 let focusTimer = null;
 const setItems = [
@@ -623,25 +621,7 @@ function scheduleClosePong() {
     pongCloseTimer = null;
     messageAllowList.delete('pong');
     pongCheckPermissions = false;
-  }, 2000);
-}
-
-function allowSubframeSync(injectOptional) {
-  if (subframeSyncCloseTimer !== null) {
-    clearTimeout(subframeSyncCloseTimer);
-    subframeSyncCloseTimer = null;
-  }
-  if (injectOptional) subframeSyncOptional = true;
-  messageAllowList.add('subframeSync');
-}
-
-function scheduleCloseSubframeSync() {
-  if (subframeSyncCloseTimer !== null) clearTimeout(subframeSyncCloseTimer);
-  subframeSyncCloseTimer = setTimeout(() => {
-    subframeSyncCloseTimer = null;
-    messageAllowList.delete('subframeSync');
-    subframeSyncOptional = false;
-  }, 2000);
+  }, 500);
 }
 
 async function pairDocumentPiP(pipId, openerId) {
@@ -741,6 +721,14 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
     }
     return;
   }
+  const isPong = message.type === 'pong';
+  const checkPermissions = pongCheckPermissions;
+  if (
+    isPong &&
+    (!messageAllowList.has('pong') || typeof sender.documentId !== 'string')
+  ) {
+    return;
+  }
   let senderTab = sender.tab;
   const mappedOpenerId = state.pipOpeners.get(senderTab.id);
   if (mappedOpenerId !== undefined) {
@@ -752,21 +740,10 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       return;
     }
   }
-  if (message.type === 'pong') {
+  if (isPong) {
     // Security: Only accept pong replies while a ping sweep is active;
     // access checks use browser-verified sender metadata, never message.body.
-    if (messageAllowList.has('pong') && typeof sender.documentId === 'string') {
-      await verifySenderDocumentAccess(sender, senderTab, pongCheckPermissions);
-    }
-    return;
-  }
-  if (message.type === 'subframeSync') {
-    if (
-      messageAllowList.has('subframeSync') &&
-      typeof sender.documentId === 'string'
-    ) {
-      await handleSubframeSyncReply(sender, senderTab, Boolean(message.body));
-    }
+    await verifySenderDocumentAccess(sender, senderTab, checkPermissions);
     return;
   }
   if (
@@ -2088,12 +2065,7 @@ async function syncSingleTabDocuments(
   }));
   const reenabledAny = enableResponses.includes('true');
 
-  return {
-    probedAny: probed.length > 0,
-    newDocuments,
-    reenabledAny,
-    syncedOptionalDocs
-  };
+  return {newDocuments, reenabledAny, syncedOptionalDocs};
 }
 
 async function cleanupDisabledSubframeState(tab, isTopFrame = false) {
@@ -2188,92 +2160,6 @@ async function verifySenderDocumentAccess(sender, senderTab, checkPermissions) {
   }
 }
 
-async function handleSubframeSyncReply(sender, senderTab, wasDisabled) {
-  if (sender.frameId === 0) return;
-  const tabFileFallbackUrl =
-    (sender.tab.url?.startsWith('file:')
-      ? parseMatchableUrl(sender.tab.url)
-      : null) ??
-    (senderTab.url?.startsWith('file:')
-      ? parseMatchableUrl(senderTab.url)
-      : null);
-  const senderUrl =
-    parseMatchableUrl(sender.url) ??
-    parseMatchableUrl(sender.origin, tabFileFallbackUrl);
-  const originPattern =
-    senderUrl !== null ? toOriginPattern(senderUrl) : '<all_urls>';
-  const permitted =
-    originPattern !== null &&
-    (await chrome.permissions
-      .contains({origins: [originPattern]})
-      .catch(() => false));
-  if (!permitted) return;
-  const currentExclude = await getExclude();
-  const excludedPatterns = currentExclude.concat(unsupportedScripts);
-  const isExcluded =
-    senderUrl !== null
-      ? matchesAnyPattern(senderUrl, excludedPatterns)
-      : currentExclude.length > 0;
-  if (isExcluded) return;
-  const allowMainWorld =
-    senderUrl === null ||
-    !matchesAnyPattern(senderUrl, unsupportedWindowScripts);
-  const optionalFiles = getOptionalScriptFiles();
-  const documentId = sender.documentId;
-  const docTabId = sender.tab.id;
-
-  if (wasDisabled) {
-    if (allowMainWorld) {
-      await executeInDocuments(docTabId, [documentId], {
-        files: ['WindowScript.js', ...optionalFiles],
-        world: 'MAIN',
-        injectImmediately: true
-      });
-    }
-    const resp = await chrome.tabs
-      .sendMessage(docTabId, {type: 'enable'}, {documentId})
-      .catch(() => null);
-    if (resp === 'true') {
-      await reattachTab(senderTab, false);
-      save();
-    }
-  } else if (
-    subframeSyncOptional &&
-    allowMainWorld &&
-    optionalFiles.length > 0
-  ) {
-    const injected = await executeInDocuments(docTabId, [documentId], {
-      files: optionalFiles,
-      world: 'MAIN',
-      injectImmediately: true
-    });
-    if (injected.length === 0) return;
-    const syncTasks = [];
-    if (
-      hasProperty(options, 'pauseonmic') &&
-      !state.micTabs.has(senderTab.id)
-    ) {
-      syncTasks.push(
-        chrome.tabs
-          .sendMessage(docTabId, {type: 'syncMic'}, {documentId})
-          .catch(() => {})
-      );
-    }
-    if (
-      hasProperty(options, 'webaudio') &&
-      (senderTab.audible || state.audiblePiP.has(senderTab.id)) &&
-      !state.media.has(senderTab.id)
-    ) {
-      syncTasks.push(
-        chrome.tabs
-          .sendMessage(docTabId, {type: 'audible', body: true}, {documentId})
-          .catch(() => {})
-      );
-    }
-    await Promise.all(syncTasks);
-  }
-}
-
 function isTrackableTab(tab) {
   return Boolean(
     tab.id &&
@@ -2311,8 +2197,6 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
     }
   }
   const optionalFiles = getOptionalScriptFiles();
-  const syncOptionalSubframes = injectOptional && optionalFiles.length > 0;
-  let usedSubframeSync = false;
   await Promise.all(
     tabs.map(async (tab) => {
       if (!isTrackableTab(tab)) return;
@@ -2340,13 +2224,6 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
             )
           : null
       ]);
-      if (!results[0].probedAny) {
-        if (!usedSubframeSync) {
-          allowSubframeSync(syncOptionalSubframes);
-          usedSubframeSync = true;
-        }
-        await send(tab.id, 'syncSubframe', syncOptionalSubframes);
-      }
       const newDocuments = [];
       const syncedOptionalDocs = [];
       let reenabledAny = false;
@@ -2397,7 +2274,6 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
       }
     })
   );
-  if (usedSubframeSync) scheduleCloseSubframeSync();
   if (stateChanged) save();
 }
 
@@ -2439,7 +2315,7 @@ function handlePermissionsRemoved() {
     await initializationCompletePromise;
     const [origins, tabs] = await Promise.all([
       syncContentScripts(),
-      chrome.tabs.query({})
+      chrome.tabs.query({discarded: false})
     ]);
     if (origins.length === 0) {
       await Promise.all(
@@ -2450,9 +2326,7 @@ function handlePermissionsRemoved() {
     }
     allowPong(true);
     await Promise.all(
-      tabs.map((tab) =>
-        isTrackableTab(tab) && !tab.discarded ? send(tab.id, 'ping') : null
-      )
+      tabs.map((tab) => (isTrackableTab(tab) ? send(tab.id, 'ping') : null))
     );
     scheduleClosePong();
   });

@@ -28,6 +28,7 @@
   )?.get;
   const getAudioTracks = window.MediaStream?.prototype?.getAudioTracks;
   const PromiseResolve = Promise.resolve.bind(Promise);
+  const promiseThen = Promise.prototype.then;
 
   const tracked = new WeakSet();
 
@@ -58,14 +59,16 @@
     window.MediaDevices.prototype.getUserMedia = function () {
       const promise = getUserMedia.apply(this, arguments);
       try {
-        PromiseResolve(promise).then(
+        promiseThen.call(
+          PromiseResolve(promise),
           (stream) => {
             try {
               const tracks = getAudioTracks
                 ? getAudioTracks.call(stream)
                 : stream?.getAudioTracks?.();
               if (tracks) {
-                for (const track of tracks) {
+                for (let i = 0; i < tracks.length; i++) {
+                  const track = tracks[i];
                   if (trackStateGetter?.call(track) === 'live')
                     trackAudio(track);
                 }

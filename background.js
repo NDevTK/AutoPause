@@ -16,10 +16,9 @@ const shortMediaDebounce = 5000; // ms, for tabs without content script access
 const pendingAudible = new Map();
 const pendingWebAudio = new Map();
 const pendingPiPTokens = new Map();
+const pendingPingSweeps = new Map();
 const lastResumed = new Map();
 let focusTimer = null;
-let activePingToken = null;
-let activePingTimer = null;
 const setItems = [
   'media',
   'backgroundaudio',
@@ -342,7 +341,7 @@ async function disableTab(tab) {
   if (unmutedSelf) {
     setTabMuted(tab.id, false);
   }
-  send(tab.id, 'disable');
+  if (!tab.discarded) send(tab.id, 'disable');
   state.micTabs.delete(tab.id);
   clearTabMediaState(tab.id);
   const inTrackedWindow =
@@ -603,14 +602,16 @@ function randomHexToken() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function startPingSweep() {
-  if (activePingTimer !== null) clearTimeout(activePingTimer);
-  activePingToken = randomHexToken();
-  activePingTimer = setTimeout(() => {
-    activePingToken = null;
-    activePingTimer = null;
-  }, 5000);
-  return activePingToken;
+function startPingSweep(checkPermissions) {
+  if (pendingPingSweeps.size >= 16) {
+    const oldest = pendingPingSweeps.keys().next().value;
+    clearTimeout(pendingPingSweeps.get(oldest)?.timer);
+    pendingPingSweeps.delete(oldest);
+  }
+  const token = randomHexToken();
+  const timer = setTimeout(() => pendingPingSweeps.delete(token), 5000);
+  pendingPingSweeps.set(token, {checkPermissions, timer});
+  return token;
 }
 
 async function pairDocumentPiP(pipId, openerId) {
@@ -722,14 +723,18 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
     }
   }
   if (message.type === 'pong') {
-    // Security: Only accept pong replies matching the active sweep token;
+    // Security: Only accept pong replies matching an active sweep token;
     // access checks use browser-verified sender metadata, never message.body.
-    if (
-      activePingToken !== null &&
-      message.body === activePingToken &&
-      typeof sender.documentId === 'string'
-    ) {
-      await verifySenderDocumentAccess(sender, senderTab);
+    const sweep =
+      typeof message.body === 'string'
+        ? pendingPingSweeps.get(message.body)
+        : undefined;
+    if (sweep !== undefined && typeof sender.documentId === 'string') {
+      await verifySenderDocumentAccess(
+        sender,
+        senderTab,
+        sweep.checkPermissions
+      );
     }
     return;
   }
@@ -2106,7 +2111,7 @@ async function cleanupDisabledSubframeState(tab, isTopFrame = false) {
   return changed;
 }
 
-async function verifySenderDocumentAccess(sender, senderTab) {
+async function verifySenderDocumentAccess(sender, senderTab, checkPermissions) {
   const tabFileFallbackUrl =
     (sender.tab.url?.startsWith('file:')
       ? parseMatchableUrl(sender.tab.url)
@@ -2117,13 +2122,16 @@ async function verifySenderDocumentAccess(sender, senderTab) {
   const senderUrl =
     parseMatchableUrl(sender.url) ??
     parseMatchableUrl(sender.origin, tabFileFallbackUrl);
-  const originPattern =
-    senderUrl !== null ? toOriginPattern(senderUrl) : '<all_urls>';
-  const permitted =
-    originPattern !== null &&
-    (await chrome.permissions
-      .contains({origins: [originPattern]})
-      .catch(() => false));
+  let permitted = true;
+  if (checkPermissions) {
+    const originPattern =
+      senderUrl !== null ? toOriginPattern(senderUrl) : '<all_urls>';
+    permitted =
+      originPattern !== null &&
+      (await chrome.permissions
+        .contains({origins: [originPattern]})
+        .catch(() => false));
+  }
   let excluded = false;
   if (permitted) {
     const currentExclude = await getExclude();
@@ -2166,6 +2174,7 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
     queryMatchingTabs(origins),
     queryMatchingTabs(excludedPatterns)
   ]);
+  let stateChanged = false;
   if (state.activeTab === null) {
     const lastFocused =
       state.autoPauseWindow === null
@@ -2183,13 +2192,15 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
     if (active) {
       state.activeTab = active.id;
       state.activeWindowId = active.windowId;
+      stateChanged = true;
     }
   }
   const excludedIds = new Set(excludedTabs.map((t) => t.id));
   const optionalFiles = getOptionalScriptFiles();
   await Promise.all(
     tabs.map(async (tab) => {
-      if (!isTrackableTab(tab) || excludedIds.has(tab.id)) return;
+      if (!isTrackableTab(tab) || tab.discarded || excludedIds.has(tab.id))
+        return;
       const tabParsedUrl = parseMatchableUrl(tab.url);
       const tabFileFallbackUrl =
         tabParsedUrl?.protocol === 'file:' ? tabParsedUrl : null;
@@ -2225,8 +2236,10 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
       }
       const reattached = newDocuments.length > 0 || reenabledAny;
       if (newDocuments.length > 0) {
+        stateChanged = true;
         await reattachTab(tab, newDocuments);
       } else if (reenabledAny) {
+        stateChanged = true;
         await reattachTab(tab, false);
       }
       if (syncedOptionalDocs.length > 0) {
@@ -2262,7 +2275,7 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
       }
     })
   );
-  save();
+  if (stateChanged) save();
 }
 
 function updateExtensionScripts(syncOptions) {
@@ -2290,11 +2303,12 @@ function handleExcludeChange(prevExclude, nextExclude) {
       queryMatchingTabs(addedExclusions)
     ]);
     const excludedIds = new Set(excludedTabs.map((t) => t.id));
-    const pingToken = startPingSweep();
+    const pingToken = startPingSweep(false);
     await Promise.all([
       ...excludedTabs.map((tab) => disableTab(tab)),
       ...tabs.map((tab) => {
-        if (!isTrackableTab(tab) || excludedIds.has(tab.id)) return;
+        if (!isTrackableTab(tab) || tab.discarded || excludedIds.has(tab.id))
+          return;
         return send(tab.id, 'ping', pingToken);
       })
     ]);
@@ -2320,10 +2334,12 @@ function handlePermissionsRemoved() {
       save();
       return;
     }
-    const pingToken = startPingSweep();
+    const pingToken = startPingSweep(true);
     await Promise.all(
       tabs.map((tab) =>
-        isTrackableTab(tab) ? send(tab.id, 'ping', pingToken) : null
+        isTrackableTab(tab) && !tab.discarded
+          ? send(tab.id, 'ping', pingToken)
+          : null
       )
     );
   });

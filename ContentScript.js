@@ -38,14 +38,6 @@
   var disabled = false;
   window.autoPauseContentState = 1;
 
-  function hasTrackedActivity() {
-    if (Elements.size > 0 || hasMic) return true;
-    for (const [, data] of AudioContexts) {
-      if (data.active || data.wasPlaying) return true;
-    }
-    return false;
-  }
-
   function disableSelf() {
     if (disabled) return;
     disabled = true;
@@ -183,7 +175,9 @@
       return;
     }
     if (message.type === 'ping') {
-      if (!disabled) send('pong', hasTrackedActivity(), undefined, false);
+      if (!disabled && typeof message.body === 'string') {
+        send('pong', message.body, undefined, false);
+      }
       return;
     }
     if (disabled) {

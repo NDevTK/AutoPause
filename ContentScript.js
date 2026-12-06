@@ -36,6 +36,7 @@
   var dispatchEventFn = EventTarget.prototype.dispatchEvent;
 
   var disabled = false;
+  var lastShortMediaAt = 0;
   window.autoPauseContentState = 1;
 
   function disableSelf() {
@@ -197,7 +198,7 @@
         'pauseOther'
       ].includes(message.type)
     )
-      checkShadow(document, false);
+      checkShadow(document);
     switch (message.type) {
       case 'visiblePopup':
         if (!visiblePopup()) break;
@@ -226,13 +227,13 @@
         break;
       case 'play':
         // When there's media already playing, tell the background script.
-        if (isPlaying()) send('play');
+        if (isPlaying()) send('play', '', undefined, false);
         resume(true);
         break;
       case 'audible':
         if (!hasAudibleMediaElement()) {
-          checkDOM(document, false);
-          if (!hasAudibleMediaElement()) checkShadow(document, false);
+          checkDOM(document);
+          if (!hasAudibleMediaElement()) checkShadow(document);
         }
         Elements.forEach((data, e) => {
           if (
@@ -241,10 +242,16 @@
             !isMuted(e) &&
             validMedia(e)
           ) {
-            onPlay(e);
+            onPlay(e, false);
           }
         });
-        if (message.body === true) activateWebAudio();
+        if (
+          message.body === true ||
+          (message.body === 'ignoreshort' &&
+            Date.now() - lastShortMediaAt >= 2500)
+        ) {
+          activateWebAudio();
+        }
         break;
       case 'inaudible':
         deactivateSilentWebAudio();
@@ -276,10 +283,10 @@
           }
           DisabledDetached.clear();
         }
-        checkShadow(document, false);
-        checkDOM(document, false);
+        checkShadow(document);
+        checkDOM(document);
         Elements.forEach((data, e) => {
-          if (!isPaused(e) && validMedia(e)) onPlay(e);
+          if (!isPaused(e) && validMedia(e)) onPlay(e, false);
         });
         notifyRunningWebAudio();
         const prevMic = hasMic;
@@ -321,7 +328,7 @@
 
   function isPlaying() {
     if (hasPlayingTrackedItem()) return true;
-    checkShadow(document, false);
+    checkShadow(document);
     return hasPlayingTrackedItem();
   }
 
@@ -394,13 +401,14 @@
     });
   }
 
-  function onPlay(e) {
+  function onPlay(e, activation = false) {
     let data = Elements.get(e);
     if (!data || isPaused(e)) return;
+    const act = Boolean(activation);
     const muted = isMuted(e);
     data.lastMuted = muted;
     if (muted) {
-      send('playMuted');
+      send('playMuted', '', undefined, false);
       return;
     }
     // If duration is unknown, wait for metadata before reporting to background.
@@ -412,7 +420,10 @@
         sent = true;
         if (Elements.get(e) === data && !isPaused(e) && !isMuted(e)) {
           data.lastMuted = false;
-          send('play', data.id, e.duration);
+          if (isFinite(e.duration) && e.duration > 0 && e.duration < 3) {
+            lastShortMediaAt = Date.now();
+          }
+          send('play', data.id, e.duration, act);
         }
       };
       e.addEventListener('durationchange', sendOnce, {
@@ -422,7 +433,10 @@
       setTimeout(sendOnce, 500);
       return;
     }
-    send('play', data.id, e.duration);
+    if (isFinite(e.duration) && e.duration > 0 && e.duration < 3) {
+      lastShortMediaAt = Date.now();
+    }
+    send('play', data.id, e.duration, act);
   }
 
   // Cross-realm brand check: the native getter throws unless e is a real HTMLMediaElement (from any realm).
@@ -569,7 +583,7 @@
               normalPlayback(target, target.playbackRate === 0);
             }
           }
-          onPlay(target);
+          onPlay(target, navigator.userActivation.isActive);
         }
       },
       {
@@ -607,6 +621,8 @@
       controller,
       detached: false,
       internalTimer: null,
+      clampTimer: null,
+      clampingVolume: false,
       lastMuted: isMuted(src),
       wasMuted: src.muted,
       volumeSeq: 0,
@@ -619,25 +635,39 @@
     src.addEventListener(
       'volumechange',
       async (event) => {
+        const target = event.srcElement;
         if (data.internalVolumeChanges > 0) {
-          data.internalVolumeChanges--;
-          event.stopImmediatePropagation();
-          if (
-            data.internalVolumeChanges === 0 &&
-            data.internalRateChanges === 0
-          ) {
-            clearInternalTimer(data);
-            if (data.detached) finishDetached(data);
+          const muteChangedWhilePaused =
+            data.wasPlaying &&
+            !disabled &&
+            !data.detached &&
+            validMedia(target) &&
+            target.muted !== data.wasMuted;
+          if (!muteChangedWhilePaused) {
+            data.internalVolumeChanges--;
+            event.stopImmediatePropagation();
+            if (data.internalVolumeChanges === 0 && data.clampTimer === null) {
+              data.clampingVolume = false;
+            }
+            if (
+              data.internalVolumeChanges === 0 &&
+              data.internalRateChanges === 0
+            ) {
+              clearInternalTimer(data);
+              if (data.detached) finishDetached(data);
+            }
+            return;
           }
-          return;
         }
         if (disabled || data.detached) return;
-        const target = event.srcElement;
         if (Elements.get(target) !== data || !validMedia(target)) return;
+        const activation = navigator.userActivation.isActive;
         if (data.wasPlaying) {
           const muteToggled = target.muted !== data.wasMuted;
           data.wasMuted = target.muted;
           if (target.volume !== 0) {
+            data.clampingVolume = false;
+            clearClampTimer(data);
             data.wasVolume = target.volume;
             queueMicrotask(() => {
               if (
@@ -652,6 +682,10 @@
               }
             });
           } else if (!muteToggled) {
+            if (data.clampingVolume) {
+              event.stopImmediatePropagation();
+              return;
+            }
             data.wasVolume = 0;
           }
           const muted = isMuted(target);
@@ -670,10 +704,10 @@
             )
               return;
             data.lastMuted = true;
-            send('playMuted');
+            send('playMuted', '', undefined, false);
           } else {
             data.lastMuted = false;
-            send('play', data.id, target.duration);
+            send('play', data.id, target.duration, activation);
           }
           return;
         }
@@ -693,7 +727,7 @@
           )
             return;
         }
-        onPlay(target);
+        onPlay(target, activation);
       },
       {
         signal: controller.signal,
@@ -755,7 +789,7 @@
             return;
           }
           if (!isPaused(target)) {
-            onPlay(target);
+            onPlay(target, navigator.userActivation.isActive);
           }
         }
       },
@@ -848,21 +882,27 @@
     if (!nextState || nextState === 'closed') {
       data.controller.abort();
       AudioContexts.delete(ctx);
-      if (data.active && !isPlaying()) send('pause');
+      if (data.active && !isPlaying()) send('pause', '', undefined, false);
     } else if (nextState === 'suspended') {
       if (data.wasPlaying || data.suspending > 0) {
         ev?.stopImmediatePropagation();
       } else if (data.active) {
         data.active = false;
-        if (!isPlaying()) send('pause');
+        if (!isPlaying()) send('pause', '', undefined, false);
       }
     } else if (nextState === 'running') {
       if (data.wasPlaying || data.active) {
+        const fromResume = data.wasPlaying;
         data.wasPlaying = false;
         data.active = true;
-        send('play');
+        send(
+          'play',
+          '',
+          undefined,
+          fromResume ? false : navigator.userActivation.isActive
+        );
       } else if (!hasAudibleMediaElement()) {
-        send('webaudio');
+        send('webaudio', '', undefined, false);
       }
     }
   }
@@ -892,7 +932,7 @@
       {signal: controller.signal, capture: true}
     );
     if (!disabled && st === 'running' && !hasAudibleMediaElement()) {
-      send('webaudio');
+      send('webaudio', '', undefined, false);
     }
   }
 
@@ -901,7 +941,7 @@
     for (const [ctx, data] of AudioContexts) {
       if (pruneDeadAudioCtx(ctx)) continue;
       if (getAudioCtxState(ctx, data.win) === 'running') {
-        send('webaudio');
+        send('webaudio', '', undefined, false);
         return;
       }
     }
@@ -917,7 +957,7 @@
         activated = true;
       }
     });
-    if (activated) send('play');
+    if (activated) send('play', '', undefined, false);
   }
 
   function deactivateSilentWebAudio() {
@@ -929,7 +969,7 @@
         changed = true;
       }
     });
-    if (changed && !isPlaying()) send('pause');
+    if (changed && !isPlaying()) send('pause', '', undefined, false);
   }
 
   window.addEventListener('autopauseextension-media', onMediaHandoff, {
@@ -962,7 +1002,14 @@
     detachMedia(src, data, false);
     // Check if all elements have paused.
     if (!isPlaying()) {
-      send('pause');
+      send('pause', '', undefined, false);
+    }
+  }
+
+  function clearClampTimer(data) {
+    if (data.clampTimer !== null) {
+      clearTimeout(data.clampTimer);
+      data.clampTimer = null;
     }
   }
 
@@ -979,6 +1026,8 @@
       data.internalTimer = null;
       data.internalVolumeChanges = 0;
       data.internalRateChanges = 0;
+      data.clampingVolume = false;
+      clearClampTimer(data);
       if (data.detached) finishDetached(data);
     }, 250);
   }
@@ -989,6 +1038,18 @@
     if (e.volume !== prev && !data.controller.signal.aborted) {
       data.internalVolumeChanges++;
       armInternalTimer(data);
+      clearClampTimer(data);
+      if (vol === 0 && data.wasPlaying && !data.detached) {
+        data.clampingVolume = true;
+        data.clampTimer = setTimeout(() => {
+          data.clampTimer = null;
+          if (data.internalVolumeChanges === 0) {
+            data.clampingVolume = false;
+          }
+        }, 0);
+      } else {
+        data.clampingVolume = false;
+      }
     }
   }
 
@@ -1003,6 +1064,8 @@
 
   function finishDetached(data) {
     clearInternalTimer(data);
+    clearClampTimer(data);
+    data.clampingVolume = false;
     try {
       data.controller?.abort();
     } catch {}
@@ -1029,13 +1092,15 @@
   function normalPlayback(src, restoreRate = true) {
     let data = Elements.get(src);
     if (data?.wasPlaying) {
+      data.wasPlaying = false;
+      data.clampingVolume = false;
+      clearClampTimer(data);
       if (src.volume !== data.wasVolume) {
         setInternalVolume(src, data, data.wasVolume);
       }
       if (restoreRate && src.playbackRate !== data.wasPlaybackRate) {
         setInternalRate(src, data, data.wasPlaybackRate);
       }
-      data.wasPlaying = false;
     }
   }
 
@@ -1103,58 +1168,55 @@
     });
   }
 
-  // report: false finds playing media without telling the background it just started playing.
-  function checkShadow(DOM = document, report = true) {
+  // Pure discovery: finds playing shadow media without re-emitting play for already-tracked elements.
+  function checkShadow(DOM = document, onDiscovered = null) {
     // If we are checking this document, also check documentPictureInPicture.
     if (
       DOM === document &&
       window.documentPictureInPicture &&
       documentPictureInPicture.window
     )
-      checkShadow(documentPictureInPicture.window.document, report);
+      checkShadow(documentPictureInPicture.window.document, onDiscovered);
     for (const e of DOM.querySelectorAll('*')) {
       let shadowDOM = shadow(e);
       if (shadowDOM !== null) {
-        checkShadow(shadowDOM, report);
+        checkShadow(shadowDOM, onDiscovered);
         addListener(shadowDOM);
         for (const m of shadowDOM.querySelectorAll('audio, video')) {
           if (!isPaused(m) && validMedia(m)) {
+            const isNew = !Elements.has(m);
             addMedia(m);
-            if (report) onPlay(m);
+            if (isNew && onDiscovered) onDiscovered(m);
           }
         }
       }
     }
   }
 
-  function checkDOM(DOM = document, report = true) {
+  function checkDOM(DOM = document) {
     if (
       DOM === document &&
       window.documentPictureInPicture &&
       documentPictureInPicture.window
     ) {
       addListener(documentPictureInPicture.window.document);
-      checkDOM(documentPictureInPicture.window.document, report);
+      checkDOM(documentPictureInPicture.window.document);
     }
     for (const e of DOM.querySelectorAll('audio, video')) {
       if (!isPaused(e)) {
         if (validMedia(e)) {
           addMedia(e);
-          if (report) onPlay(e);
         }
       }
     }
   }
 
-  function send(message, body = '', duration, activation) {
+  function send(message, body = '', duration, activation = false) {
     if (disabled) return;
     const msg = {
       type: message,
       body: body,
-      userActivation:
-        typeof activation === 'boolean'
-          ? activation
-          : navigator.userActivation.isActive
+      userActivation: Boolean(activation)
     };
     if (duration !== undefined) msg.duration = duration;
     chrome.runtime.sendMessage(msg)?.catch?.(() => {});
@@ -1167,7 +1229,7 @@
       if (hasMic) {
         hasMic = false;
         MicTracks.clear();
-        send('micStop');
+        send('micStop', '', undefined, false);
       }
       let hasActiveAudioCtx = false;
       for (const [, data] of AudioContexts) {
@@ -1176,7 +1238,9 @@
           break;
         }
       }
-      if (Elements.size > 0 || hasActiveAudioCtx) send('pause');
+      if (Elements.size > 0 || hasActiveAudioCtx) {
+        send('pause', '', undefined, false);
+      }
     },
     {
       passive: true
@@ -1195,8 +1259,12 @@
   function checkVisibility() {
     if (disabled || isDocumentPiP()) return;
     if (!visiblePopup()) {
-      checkShadow();
-      if (Elements.size > 0) send('hidden');
+      let foundMutedShadow = false;
+      checkShadow(document, (m) => {
+        if (isMuted(m)) foundMutedShadow = true;
+      });
+      if (foundMutedShadow) send('playMuted', '', undefined, false);
+      if (Elements.size > 0) send('hidden', '', undefined, false);
     }
   }
 

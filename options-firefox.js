@@ -43,27 +43,39 @@ function extractMainShortcutKey(event) {
   if (/^[a-zA-Z]$/.test(event.key)) {
     return {key: event.key.toUpperCase(), standalone: false};
   }
-  const letterMatch = /^Key([A-Z])$/.exec(event.code);
-  if (letterMatch) return {key: letterMatch[1], standalone: false};
-  const digitMatch = /^Digit([0-9])$/.exec(event.code);
-  if (digitMatch) return {key: digitMatch[1], standalone: false};
+  if (/^[0-9]$/.test(event.key)) {
+    return {key: event.key, standalone: false};
+  }
   if (/^F(?:[1-9]|1[0-2])$/.test(event.key)) {
     return {key: event.key, standalone: true};
   }
   if (mediaKeys.has(event.key)) {
     return {key: event.key, standalone: true};
   }
-  if (event.code === 'Comma' || event.key === ',') {
+  if (event.key === ',') {
     return {key: 'Comma', standalone: false};
   }
-  if (event.code === 'Period' || event.key === '.') {
+  if (event.key === '.') {
     return {key: 'Period', standalone: false};
   }
-  if (event.code === 'Space' || event.key === ' ') {
+  if (event.key === ' ') {
     return {key: 'Space', standalone: false};
   }
   if (namedSpecialKeys.has(event.key)) {
     return {key: namedSpecialKeys.get(event.key), standalone: false};
+  }
+  const letterMatch = /^Key([A-Z])$/.exec(event.code);
+  if (letterMatch) return {key: letterMatch[1], standalone: false};
+  const digitMatch = /^Digit([0-9])$/.exec(event.code);
+  if (digitMatch) return {key: digitMatch[1], standalone: false};
+  if (event.code === 'Comma') {
+    return {key: 'Comma', standalone: false};
+  }
+  if (event.code === 'Period') {
+    return {key: 'Period', standalone: false};
+  }
+  if (event.code === 'Space') {
+    return {key: 'Space', standalone: false};
   }
   return null;
 }
@@ -290,7 +302,7 @@ async function getCommands() {
       resetBtn.className = 'btn-subtle';
       resetBtn.textContent = 'Reset defaults';
       resetBtn.addEventListener('click', async () => {
-        await Promise.all(
+        await Promise.allSettled(
           commands.map((cmd) => browser.commands.reset(cmd.name))
         );
         getCommands();

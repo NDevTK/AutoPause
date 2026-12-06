@@ -230,8 +230,8 @@ function refreshAudibleTabs() {
       : null;
   const query =
     windowLimit !== null && pipMap.size === 0
-      ? {audible: true, windowId: windowLimit}
-      : {audible: true};
+      ? {audible: true, muted: false, windowId: windowLimit}
+      : {audible: true, muted: false};
   chrome.tabs.query(query, async (tabs) => {
     void chrome.runtime.lastError;
     if (seq !== audibleRefreshSeq) return;
@@ -239,7 +239,7 @@ function refreshAudibleTabs() {
     const seenIds = new Set();
     const list = [];
     for (const t of raw) {
-      if (typeof t.id !== 'number') continue;
+      if (typeof t.id !== 'number' || t.mutedInfo?.muted) continue;
       const openerId = pipMap.get(t.id);
       let candidate = t;
       if (openerId !== undefined) {
@@ -299,7 +299,10 @@ if (goToAudibleBtn) {
 }
 
 chrome.tabs.onUpdated?.addListener((_tabId, changeInfo) => {
-  if (hasProperty(changeInfo, 'audible')) {
+  if (
+    hasProperty(changeInfo, 'audible') ||
+    hasProperty(changeInfo, 'mutedInfo')
+  ) {
     refreshAudibleTabs();
   }
 });
@@ -459,9 +462,16 @@ function renderAllowedChips(focusIndex = null) {
           permissionsTouchedByUser = true;
           pendingAllowedFocusIndex = viaKeyboard ? idx : null;
           chrome.permissions.remove({origins: [target]}, (removed) => {
-            void chrome.runtime.lastError;
-            if (!removed) {
+            const err = chrome.runtime.lastError;
+            if (err || !removed) {
               pendingAllowedFocusIndex = null;
+              if (err) {
+                showPermissionError(
+                  err.message ||
+                    `Could not remove permission: ${formatMatchPattern(target)}`
+                );
+              }
+              getPermissions();
             }
           });
         })
@@ -487,8 +497,8 @@ function persistExcludeList() {
     if (hadError && pendingExcludeWrites === 0) {
       chrome.storage.sync.get('exclude', (res) => {
         void chrome.runtime.lastError;
-        if (Array.isArray(res?.exclude)) {
-          excludeList = res.exclude;
+        if (Array.isArray(res?.exclude) || (res && res.exclude === undefined)) {
+          excludeList = sanitizeExcludeList(res?.exclude);
           renderExcludeChips();
           syncSiteExcludeCheckbox();
           syncTabContext();
@@ -573,7 +583,13 @@ function requestAllowedOrigins(patterns, clearInput = false) {
       origins: add
     },
     (granted) => {
-      void chrome.runtime.lastError;
+      const err = chrome.runtime.lastError;
+      if (err) {
+        showPermissionError(
+          err.message || `Could not request permission for: ${add.join(', ')}`
+        );
+        return;
+      }
       if (granted && clearInput) {
         userinput.value = '';
         userinput.setCustomValidity('');
@@ -705,8 +721,12 @@ document.getElementById('focusallowed')?.addEventListener('click', () => {
 
 document.getElementById('revokeaccess')?.addEventListener('click', () => {
   if (!currentSitePattern) return;
-  chrome.permissions.remove({origins: [currentSitePattern]}, () => {
-    void chrome.runtime.lastError;
+  chrome.permissions.remove({origins: [currentSitePattern]}, (removed) => {
+    const err = chrome.runtime.lastError;
+    if (err || !removed) {
+      getPermissions();
+      refreshCurrentTab();
+    }
   });
 });
 
@@ -739,8 +759,12 @@ if (siteExcludeEl) {
   });
 }
 
-function hasBroaderExcludeForUrl(url, exactPattern) {
-  for (const pattern of excludeList) {
+function hasOtherMatchingPattern(url, isFile, list, exactPattern) {
+  if (isFile) {
+    return exactPattern !== '<all_urls>' && list.includes('<all_urls>');
+  }
+  if (!url) return false;
+  for (const pattern of list) {
     if (pattern === exactPattern) continue;
     if (matchesUrlPattern(url, pattern)) return true;
   }
@@ -778,7 +802,14 @@ function getCurrentSiteAccess() {
     permissions.includes(currentSitePattern)
   );
   const coveredByBroader =
-    hasHostAccess && (!hasExactPerm || permissions.includes('<all_urls>'));
+    hasHostAccess &&
+    (!hasExactPerm ||
+      hasOtherMatchingPattern(
+        currentSiteUrl,
+        currentSiteIsFile,
+        permissions,
+        currentSitePattern
+      ));
   return {
     hasExactPerm,
     coveredByBroader,
@@ -790,12 +821,12 @@ function getCurrentSiteExclusion() {
   const hasExactExclude = Boolean(
     currentSitePattern && excludeList.includes(currentSitePattern)
   );
-  const coveredByBroaderExclude = currentSiteIsFile
-    ? excludeList.includes('<all_urls>')
-    : Boolean(
-        currentSiteUrl &&
-        hasBroaderExcludeForUrl(currentSiteUrl, currentSitePattern)
-      );
+  const coveredByBroaderExclude = hasOtherMatchingPattern(
+    currentSiteUrl,
+    currentSiteIsFile,
+    excludeList,
+    currentSitePattern
+  );
   return {
     hasExactExclude,
     coveredByBroaderExclude,
@@ -923,13 +954,25 @@ function syncTabContext() {
   }
 }
 
+function sanitizeExcludeList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const sanitized = [];
+  for (const entry of raw) {
+    const normalized = normalizeSitePattern(entry);
+    if (normalized !== null && !sanitized.includes(normalized)) {
+      sanitized.push(normalized);
+    }
+  }
+  return sanitized;
+}
+
 // Security: chrome.storage.sync is not safe from website content scripts.
 chrome.storage.sync.get(['options', 'exclude'], (result) => {
   if (typeof result.options === 'object' && result.options !== null) {
     options = result.options;
   }
   if (Array.isArray(result.exclude)) {
-    excludeList = result.exclude;
+    excludeList = sanitizeExcludeList(result.exclude);
   }
   renderExcludeChips();
   syncSiteExcludeCheckbox();
@@ -986,19 +1029,21 @@ chrome.storage.onChanged.addListener((result, areaName) => {
     pendingOptionWrites === 0 &&
     typeof result.options === 'object' &&
     result.options !== null &&
-    typeof result.options.newValue === 'object' &&
-    result.options.newValue !== null
+    ((typeof result.options.newValue === 'object' &&
+      result.options.newValue !== null) ||
+      result.options.newValue === undefined)
   ) {
-    options = result.options.newValue;
+    options = result.options.newValue ?? {};
     applyChanges();
   }
   if (
     pendingExcludeWrites === 0 &&
     typeof result.exclude === 'object' &&
     result.exclude !== null &&
-    Array.isArray(result.exclude.newValue)
+    (Array.isArray(result.exclude.newValue) ||
+      result.exclude.newValue === undefined)
   ) {
-    excludeList = result.exclude.newValue;
+    excludeList = sanitizeExcludeList(result.exclude.newValue);
     renderExcludeChips();
     syncSiteExcludeCheckbox();
     syncTabContext();

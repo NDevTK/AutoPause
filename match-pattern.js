@@ -255,6 +255,14 @@ export function matchesAnyPattern(url, patterns) {
   return false;
 }
 
+export function isUrlPermitted(url, origins, exclude = []) {
+  return (
+    url !== null &&
+    matchesAnyPattern(url, origins) &&
+    !matchesAnyPattern(url, exclude)
+  );
+}
+
 export function formatMatchPattern(pattern) {
   if (pattern === '<all_urls>') return 'All sites';
   if (pattern === 'file:///*') return 'file:///';

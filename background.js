@@ -1,5 +1,6 @@
 /* global chrome */
 import {
+  isUrlPermitted,
   isValidPatternPort,
   matchesAnyPattern,
   normalizeMatchPattern
@@ -19,6 +20,7 @@ const pendingPiPTokens = new Map();
 const messageAllowList = new Set();
 const seenPongDocs = new Set();
 let pongCheckPermissions = false;
+let pongPermittedOrigins = null;
 let pongCloseTimer = null;
 const lastResumed = new Map();
 let focusTimer = null;
@@ -48,6 +50,8 @@ state.activeWindowId = null;
 state.lastPlaying = null;
 state.lastToggled = null;
 state.lastLocked = null;
+state.heldByMic = false;
+state.heldByOther = false;
 state.otherTabs = new Set(); // Tab IDs of media with no permission to access.
 state.mutedTabs = new Set(); // Tab IDs of all muted media.
 state.ignoredTabs = new Set();
@@ -68,6 +72,7 @@ const initializationCompletePromise = new Promise((resolve) => {
 });
 
 let savePending = false;
+let activeSavePending = false;
 
 function serializeState() {
   const temp = Object.assign({}, state);
@@ -84,7 +89,29 @@ function save() {
   savePending = true;
   queueMicrotask(() => {
     savePending = false;
-    chrome.storage.session.set({state: serializeState()});
+    activeSavePending = false;
+    chrome.storage.session.set({
+      state: serializeState(),
+      active: {
+        activeTab: state.activeTab,
+        activeWindowId: state.activeWindowId
+      }
+    });
+  });
+}
+
+function saveActive() {
+  if (savePending || activeSavePending) return;
+  activeSavePending = true;
+  queueMicrotask(() => {
+    activeSavePending = false;
+    if (savePending) return;
+    chrome.storage.session.set({
+      active: {
+        activeTab: state.activeTab,
+        activeWindowId: state.activeWindowId
+      }
+    });
   });
 }
 
@@ -121,7 +148,7 @@ function updateBadge() {
 
 async function restore() {
   const [result, result2] = await Promise.all([
-    chrome.storage.session.get('state'),
+    chrome.storage.session.get(['state', 'active']),
     chrome.storage.sync.get('options')
   ]);
   if (typeof result.state === 'object' && result.state !== null) {
@@ -139,6 +166,22 @@ async function restore() {
       result.state.playSeq = 0;
     }
     state = Object.assign(state, result.state);
+    state.heldByMic = Boolean(state.heldByMic);
+    state.heldByOther = Boolean(state.heldByOther);
+  }
+  if (typeof result.active === 'object' && result.active !== null) {
+    if (
+      typeof result.active.activeTab === 'number' ||
+      result.active.activeTab === null
+    ) {
+      state.activeTab = result.active.activeTab;
+    }
+    if (
+      typeof result.active.activeWindowId === 'number' ||
+      result.active.activeWindowId === null
+    ) {
+      state.activeWindowId = result.active.activeWindowId;
+    }
   }
   if (typeof result2.options === 'object' && result2.options !== null) {
     options = Object.assign({}, result2.options);
@@ -148,6 +191,45 @@ async function restore() {
 }
 
 restore();
+
+function isPausedPending(id) {
+  return state.pendingMedia.has(id) && !state.pendingAuthorized.has(id);
+}
+
+function hasResumableMedia(id) {
+  return state.media.has(id) || isPausedPending(id);
+}
+
+function getStoredPreferred() {
+  if (state.lastToggled !== null) {
+    return {tabId: state.lastToggled, force: true};
+  }
+  if (state.lastLocked !== null) {
+    return {tabId: state.lastLocked, force: false};
+  }
+  return {tabId: null, force: false};
+}
+
+function maybeResumeAfterHold() {
+  if (state.locked || state.manualPaused || state.micTabs.size > 0) {
+    return false;
+  }
+  const blockedByOther =
+    state.otherTabs.size > 0 && !hasProperty(options, 'ignoreother');
+  if (blockedByOther) return false;
+  if (
+    state.mediaPlaying === null &&
+    (state.heldByMic ||
+      state.heldByOther ||
+      state.lastToggled !== null ||
+      state.lastLocked !== null)
+  ) {
+    const {tabId, force} = getStoredPreferred();
+    resumeFromHold(tabId, force);
+    return true;
+  }
+  return false;
+}
 
 function sameOptions(a, b) {
   const aKeys = Object.keys(a);
@@ -183,10 +265,13 @@ function applyOptionsUpdate(nextOptions) {
   }
   if (
     !hasProperty(prevOptions, 'ignoreother') &&
-    hasProperty(options, 'ignoreother') &&
-    state.otherTabs.has(state.mediaPlaying)
+    hasProperty(options, 'ignoreother')
   ) {
-    onPause(state.mediaPlaying);
+    if (state.otherTabs.has(state.mediaPlaying)) {
+      onPause(state.mediaPlaying);
+    } else if (maybeResumeAfterHold()) {
+      save();
+    }
   }
   if (
     !hasProperty(prevOptions, 'resumelimit') &&
@@ -238,10 +323,11 @@ chrome.storage.onChanged.addListener(async (result, areaName) => {
   if (
     typeof result.options === 'object' &&
     result.options !== null &&
-    typeof result.options.newValue === 'object' &&
-    result.options.newValue !== null
+    ((typeof result.options.newValue === 'object' &&
+      result.options.newValue !== null) ||
+      result.options.newValue === undefined)
   ) {
-    applyOptionsUpdate(result.options.newValue);
+    applyOptionsUpdate(result.options.newValue ?? {});
   }
   if (
     typeof result.exclude === 'object' &&
@@ -375,7 +461,7 @@ async function disableTab(tab) {
     setTabMuted(tab.id, false);
   }
   if (!tab.discarded) send(tab.id, 'disable');
-  state.micTabs.delete(tab.id);
+  const hadMic = state.micTabs.delete(tab.id);
   clearTabMediaState(tab.id);
   const inTrackedWindow =
     state.autoPauseWindow === null || state.autoPauseWindow === tab.windowId;
@@ -389,11 +475,16 @@ async function disableTab(tab) {
   if (inTrackedWindow && !state.ignoredTabs.has(tab.id) && audible) {
     state.otherTabs.add(tab.id);
     if (hasProperty(options, 'ignoreother')) {
-      onPause(tab.id);
+      if (!onPause(tab.id) && hadMic) maybeResumeAfterHold();
+    } else if (state.mediaPlaying === tab.id) {
+      state.mediaPlaying = null;
+      state.heldByOther = true;
     }
   } else {
-    state.otherTabs.delete(tab.id);
-    onPause(tab.id);
+    const removedOther = state.otherTabs.delete(tab.id);
+    if (!onPause(tab.id) && (hadMic || removedOther)) {
+      maybeResumeAfterHold();
+    }
   }
 }
 
@@ -460,13 +551,14 @@ function setIgnoredTab(tabId, enabled = !state.ignoredTabs.has(tabId)) {
   } else {
     releaseTab(tabId);
     state.ignoredTabs.add(tabId);
-    state.micTabs.delete(tabId);
+    const hadMic = state.micTabs.delete(tabId);
     state.audiblePiP.delete(tabId);
     if (state.activeTab === tabId) {
       state.activeTab = null;
       state.activeWindowId = null;
     }
     remove(tabId);
+    if (hadMic) maybeResumeAfterHold();
   }
 }
 
@@ -492,12 +584,13 @@ async function setAutoPauseWindowId(
   if (seq !== windowLimitSeq) return;
   const toReattach = [];
   let windowActiveTabId = null;
+  let removedAnyMic = false;
   for (const tab of tabs) {
     if (!isTrackableTab(tab)) continue;
     if (state.autoPauseWindow !== null) {
       if (tab.windowId !== state.autoPauseWindow) {
         releaseTab(tab.id);
-        state.micTabs.delete(tab.id);
+        if (state.micTabs.delete(tab.id)) removedAnyMic = true;
         state.audiblePiP.delete(tab.id);
         if (state.activeTab === tab.id) {
           state.activeTab = null;
@@ -544,40 +637,49 @@ async function setAutoPauseWindowId(
     );
     if (seq !== windowLimitSeq) return;
   }
+  if (removedAnyMic) maybeResumeAfterHold();
   save();
 }
 
 function resumeFromHold(preferredTab = null, forcePreferred = false) {
   if (state.locked || state.manualPaused) return;
   if (state.micTabs.size > 0) {
-    state.mediaPlaying = [...state.micTabs][state.micTabs.size - 1];
+    state.heldByMic = true;
     return;
   }
-  const hasPreferred =
-    preferredTab !== null &&
-    (state.media.has(preferredTab) ||
-      (state.pendingMedia.has(preferredTab) &&
-        !state.pendingAuthorized.has(preferredTab))) &&
-    !state.ignoredTabs.has(preferredTab);
   const blockedByOther =
     state.otherTabs.size > 0 && !hasProperty(options, 'ignoreother');
+  if (blockedByOther) {
+    state.heldByOther = true;
+    if (
+      state.activeTab !== null &&
+      (hasResumableMedia(state.activeTab) ||
+        state.mutedTabs.has(state.activeTab))
+    ) {
+      releaseTab(state.activeTab);
+    }
+    return;
+  }
+
+  state.heldByMic = false;
+  state.heldByOther = false;
+  state.lastToggled = null;
+  state.lastLocked = null;
+
+  const hasPreferred =
+    preferredTab !== null &&
+    hasResumableMedia(preferredTab) &&
+    !state.ignoredTabs.has(preferredTab);
   if (
-    blockedByOther ||
-    ((!hasPreferred || !forcePreferred) &&
-      hasProperty(options, 'disableresume'))
+    (!hasPreferred || !forcePreferred) &&
+    hasProperty(options, 'disableresume')
   ) {
     if (
       state.activeTab !== null &&
-      (state.media.has(state.activeTab) ||
-        (state.pendingMedia.has(state.activeTab) &&
-          !state.pendingAuthorized.has(state.activeTab)) ||
+      (hasResumableMedia(state.activeTab) ||
         state.mutedTabs.has(state.activeTab))
     ) {
-      if (blockedByOther) {
-        releaseTab(state.activeTab);
-      } else {
-        play(state.activeTab);
-      }
+      play(state.activeTab);
     }
     return;
   }
@@ -585,9 +687,10 @@ function resumeFromHold(preferredTab = null, forcePreferred = false) {
   if (
     hasProperty(options, 'multipletabs') &&
     state.backgroundaudio.size === 0 &&
-    state.media.size > 0
+    (state.media.size > 0 || result !== null)
   ) {
-    state.mediaPlaying = result;
+    state.mediaPlaying =
+      result !== null && state.media.has(result) ? result : null;
     if (result !== null) {
       for (const tabId of state.media) {
         if (!state.legacyMedia.has(tabId) || tabId === result) {
@@ -595,13 +698,20 @@ function resumeFromHold(preferredTab = null, forcePreferred = false) {
         }
       }
       if (state.pendingMedia.has(result)) {
+        state.pendingAuthorized.add(result);
         play(result, forcePreferred);
       }
     }
   } else if (result !== null) {
     // Ignore pause event due to this hotkey
-    state.mediaPlaying = result;
+    if (state.media.has(result)) {
+      state.mediaPlaying = result;
+    } else if (state.pendingMedia.has(result)) {
+      state.pendingAuthorized.add(result);
+    }
     play(result, forcePreferred);
+  } else if (state.activeTab !== null && state.mutedTabs.has(state.activeTab)) {
+    play(state.activeTab);
   }
 }
 
@@ -609,16 +719,21 @@ function setManualPaused(enabled = !state.manualPaused) {
   if (enabled === state.manualPaused) return;
   if (enabled) {
     state.manualPaused = true;
-    state.lastToggled = state.mediaPlaying;
+    if (
+      state.mediaPlaying !== null &&
+      !state.micTabs.has(state.mediaPlaying) &&
+      !state.otherTabs.has(state.mediaPlaying)
+    ) {
+      state.lastToggled = state.mediaPlaying;
+    }
     state.mediaPlaying = null;
     updateBadge();
     pauseAll();
   } else {
     state.manualPaused = false;
-    const preferred = state.lastToggled;
-    state.lastToggled = null;
     updateBadge();
-    resumeFromHold(preferred, true);
+    const {tabId, force} = getStoredPreferred();
+    resumeFromHold(tabId, force);
   }
 }
 
@@ -662,13 +777,18 @@ function isValidPiPToken(token) {
   return typeof token === 'string' && /^[0-9a-f]{32}$/.test(token);
 }
 
-function allowPong(checkPermissions) {
+function allowPong(checkPermissions, permittedOrigins = null) {
   if (pongCloseTimer !== null) {
     clearTimeout(pongCloseTimer);
     pongCloseTimer = null;
   }
   seenPongDocs.clear();
-  if (checkPermissions) pongCheckPermissions = true;
+  if (checkPermissions) {
+    pongCheckPermissions = true;
+    pongPermittedOrigins = permittedOrigins;
+  } else if (pongCheckPermissions) {
+    pongPermittedOrigins = null;
+  }
   messageAllowList.add('pong');
 }
 
@@ -679,6 +799,7 @@ function scheduleClosePong() {
     seenPongDocs.clear();
     messageAllowList.delete('pong');
     pongCheckPermissions = false;
+    pongPermittedOrigins = null;
   }, 500);
 }
 
@@ -786,6 +907,7 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
   }
   const isPong = message.type === 'pong';
   const checkPermissions = pongCheckPermissions;
+  const permittedOrigins = pongPermittedOrigins;
   if (isPong) {
     if (
       !messageAllowList.has('pong') ||
@@ -810,7 +932,12 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
   if (isPong) {
     // Security: Only accept pong replies while a ping sweep is active;
     // access checks use browser-verified sender metadata, never message.body.
-    await verifySenderDocumentAccess(sender, senderTab, checkPermissions);
+    await verifySenderDocumentAccess(
+      sender,
+      senderTab,
+      checkPermissions,
+      permittedOrigins
+    );
     return;
   }
   if (
@@ -820,7 +947,7 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
     return;
   if (state.ignoredTabs.has(senderTab.id)) return;
   const removedOther = state.otherTabs.delete(senderTab.id);
-  if (removedOther && pendingAudible.has(senderTab.id)) {
+  if (pendingAudible.has(senderTab.id)) {
     clearTimeout(pendingAudible.get(senderTab.id));
     pendingAudible.delete(senderTab.id);
   }
@@ -877,7 +1004,8 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
         !state.pendingMedia.has(senderTab.id) &&
         !state.mutedTabs.has(senderTab.id) &&
         !state.mutedMedia.has(senderTab.id) &&
-        !pendingWebAudio.has(senderTab.id)
+        !pendingWebAudio.has(senderTab.id) &&
+        !removedOther
       )
         break;
       if (await isPlaying(senderTab.id)) break;
@@ -889,7 +1017,7 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
     case 'micStop':
       if (!state.micTabs.has(senderTab.id)) break;
       if ((await send(senderTab.id, 'hasMic')) === 'true') break;
-      onMicStop(senderTab.id);
+      await onMicStop(senderTab.id, senderTab);
       break;
     case 'webaudio':
       if (
@@ -901,6 +1029,9 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
       ) {
         const id = senderTab.id;
         if (pendingWebAudio.has(id)) clearTimeout(pendingWebAudio.get(id));
+        const delay = hasProperty(options, 'ignoreshort')
+          ? shortMediaDebounce
+          : 2100;
         pendingWebAudio.set(
           id,
           setTimeout(async () => {
@@ -908,14 +1039,22 @@ chrome.runtime.onMessage.addListener(async (message, sender) => {
             if (!hasProperty(options, 'webaudio') || state.media.has(id))
               return;
             const tab = await chrome.tabs.get(id).catch(() => null);
-            if (tab && (tab.audible || state.audiblePiP.has(id)))
-              send(id, 'audible', true);
-          }, 2100)
+            if (tab && (tab.audible || state.audiblePiP.has(id))) {
+              send(
+                id,
+                'audible',
+                hasProperty(options, 'ignoreshort') ? 'ignoreshort' : true
+              );
+            }
+          }, delay)
         );
       }
       break;
   }
-  if (removedOther) save();
+  if (removedOther) {
+    if (!onPause(senderTab.id)) maybeResumeAfterHold();
+    save();
+  }
 });
 
 chrome.tabs.onReplaced.addListener(async (newId, oldId) => {
@@ -938,8 +1077,10 @@ chrome.tabs.onReplaced.addListener(async (newId, oldId) => {
     }
   }
   if (state.audiblePiP.delete(oldId)) changed = true;
-  if (state.micTabs.delete(oldId)) changed = true;
+  const hadMic = state.micTabs.delete(oldId);
+  if (hadMic) changed = true;
   if (remove(oldId)) changed = true;
+  if (hadMic && maybeResumeAfterHold()) changed = true;
   if (transferBg) {
     state.backgroundaudio.add(newId);
     changed = true;
@@ -956,21 +1097,59 @@ function onMicStart(tab) {
     save();
     return;
   }
-  state.mediaPlaying = tab.id;
+  if (
+    (state.mediaPlaying !== null && state.mediaPlaying !== tab.id) ||
+    state.media.size > 0 ||
+    state.pendingMedia.size > 0
+  ) {
+    state.heldByMic = true;
+  }
+  const selfAudibleMedia =
+    !tab.mutedInfo?.muted &&
+    (tab.audible || state.audiblePiP.has(tab.id)) &&
+    (state.media.has(tab.id) ||
+      (state.otherTabs.has(tab.id) && !hasProperty(options, 'ignoreother')));
+  state.mediaPlaying = selfAudibleMedia ? tab.id : null;
   if (tab.id === state.activeTab) state.lastPlaying = null;
   pauseOther(tab.id, false);
   save();
 }
 
-function onMicStop(id) {
+async function onMicStop(id, tabHint = null) {
   if (!state.micTabs.has(id)) return;
   state.micTabs.delete(id);
-  if (
-    !state.media.has(id) &&
-    (!state.otherTabs.has(id) || hasProperty(options, 'ignoreother')) &&
-    !state.audiblePiP.has(id)
-  ) {
-    onPause(id);
+  if (state.micTabs.size > 0) {
+    if (state.mediaPlaying === id) {
+      state.mediaPlaying = null;
+      state.heldByMic = true;
+    }
+    save();
+    return;
+  }
+  const tab = tabHint ?? (await chrome.tabs.get(id).catch(() => null));
+  if (state.micTabs.size > 0) {
+    save();
+    return;
+  }
+  const isActivelyAudible = Boolean(
+    tab &&
+    !tab.mutedInfo?.muted &&
+    (tab.audible || state.audiblePiP.has(id)) &&
+    (state.media.has(id) ||
+      (state.otherTabs.has(id) && !hasProperty(options, 'ignoreother')))
+  );
+  if (isActivelyAudible) {
+    state.heldByMic = false;
+    state.mediaPlaying = id;
+    save();
+    return;
+  }
+  if (state.mediaPlaying === id) {
+    state.lastPlaying = id;
+    autoResume(id);
+    state.heldByMic = false;
+  } else {
+    maybeResumeAfterHold();
   }
   save();
 }
@@ -1009,6 +1188,9 @@ function onPlay(tab, id = '', userActivation = false) {
     if (!tab.audible && !state.audiblePiP.has(tab.id)) {
       state.pendingAuthorized.add(tab.id);
       save();
+    } else if (state.mediaPlaying === null && state.media.has(tab.id)) {
+      state.mediaPlaying = tab.id;
+      save();
     }
     return;
   }
@@ -1045,8 +1227,10 @@ function onPlay(tab, id = '', userActivation = false) {
   if (prevPlaying !== tab.id) {
     state.playSeq++;
   }
-  if (state.lastToggled === tab.id) state.lastToggled = null;
-  if (state.lastLocked === tab.id) state.lastLocked = null;
+  state.heldByMic = false;
+  state.heldByOther = false;
+  state.lastToggled = null;
+  state.lastLocked = null;
 
   if (tab.id == state.activeTab) state.lastPlaying = null;
   if (state.media.has(tab.id)) {
@@ -1144,7 +1328,7 @@ async function tabChange(tab, winType = null) {
   if (state.activeTab !== tab.id || state.activeWindowId !== tab.windowId) {
     state.activeTab = tab.id;
     state.activeWindowId = tab.windowId;
-    save();
+    saveActive();
   }
 
   if (hasProperty(options, 'ignoretabchange')) return;
@@ -1164,9 +1348,13 @@ async function tabChange(tab, winType = null) {
 
   if (
     state.media.has(tab.id) ||
-    (state.pendingMedia.has(tab.id) && !state.pendingAuthorized.has(tab.id)) ||
+    isPausedPending(tab.id) ||
     state.mutedTabs.has(tab.id)
   ) {
+    if (isPausedPending(tab.id)) {
+      state.pendingAuthorized.add(tab.id);
+      save();
+    }
     play(tab.id);
   } else if (state.otherTabs.has(tab.id)) {
     onPlay(tab);
@@ -1174,25 +1362,29 @@ async function tabChange(tab, winType = null) {
 }
 
 function getResumeTab(exclude) {
-  const tabs =
-    state.backgroundaudio.size > 0 ||
-    hasProperty(options, 'pauseoninactive') ||
-    hasProperty(options, 'noauto')
-      ? state.backgroundaudio
-      : state.media;
-
   // Prefer the active tab
   if (
     state.activeTab !== null &&
-    (state.media.has(state.activeTab) ||
-      (state.pendingMedia.has(state.activeTab) &&
-        !state.pendingAuthorized.has(state.activeTab))) &&
+    hasResumableMedia(state.activeTab) &&
     state.activeTab !== exclude
   ) {
     return state.activeTab;
   }
 
-  const resumableMedia = Array.from(tabs).filter(
+  const useBgOnly =
+    state.backgroundaudio.size > 0 ||
+    hasProperty(options, 'pauseoninactive') ||
+    hasProperty(options, 'noauto');
+
+  if (useBgOnly) {
+    const resumableBg = Array.from(state.backgroundaudio).filter(
+      (id) =>
+        id !== exclude && hasResumableMedia(id) && !state.legacyMedia.has(id)
+    );
+    return resumableBg.length > 0 ? resumableBg.pop() : null;
+  }
+
+  const resumableMedia = Array.from(state.media).filter(
     (id) => id !== exclude && !state.legacyMedia.has(id)
   );
 
@@ -1243,13 +1435,22 @@ chrome.windows.onFocusChanged.addListener(async (id) => {
 });
 
 // Don't track unrelated windows.
-chrome.tabs.onDetached.addListener(async (id) => {
+chrome.tabs.onDetached.addListener(async (id, info) => {
   await initializationCompletePromise;
-  if (state.autoPauseWindow === null) return;
+  if (
+    state.autoPauseWindow === null ||
+    (info && info.oldWindowId !== state.autoPauseWindow)
+  )
+    return;
   releaseTab(id);
   state.audiblePiP.delete(id);
-  state.micTabs.delete(id);
+  if (state.activeTab === id) {
+    state.activeTab = null;
+    state.activeWindowId = null;
+  }
+  const hadMic = state.micTabs.delete(id);
   remove(id);
+  if (hadMic) maybeResumeAfterHold();
   save();
 });
 
@@ -1293,12 +1494,12 @@ async function runCommand(command, tab) {
         (await chrome.windows.getLastFocused().catch(() => null))?.id ??
         null;
       const rawAudible = await chrome.tabs
-        .query({audible: true})
+        .query({audible: true, muted: false})
         .catch(() => []);
       const candidates = [];
       const seenIds = new Set();
       for (const t of rawAudible) {
-        if (typeof t.id !== 'number') continue;
+        if (typeof t.id !== 'number' || t.mutedInfo?.muted) continue;
         const resolvedId = state.pipOpeners.get(t.id);
         const candidate =
           resolvedId !== undefined
@@ -1321,7 +1522,7 @@ async function runCommand(command, tab) {
           Number(a.windowId === currentWinId)
       );
       let targetTab = candidates[0] ?? null;
-      if (!targetTab && state.media.size > 0) {
+      if (!targetTab && (state.media.size > 0 || state.pendingMedia.size > 0)) {
         const resumeId = getResumeTab();
         if (resumeId !== null) {
           targetTab = await chrome.tabs.get(resumeId).catch(() => null);
@@ -1438,7 +1639,11 @@ async function pause(id) {
   }
   if (state.otherTabs.has(id)) return;
   lastResumed.delete(id);
-  if (hasProperty(options, 'muteonpause') && state.media.has(id)) {
+  if (
+    hasProperty(options, 'muteonpause') &&
+    state.media.has(id) &&
+    !(state.mutedMedia.has(id) && state.mutedTabs.has(id))
+  ) {
     setTabMuted(id, true);
   }
   await send(id, 'pause');
@@ -1463,9 +1668,18 @@ function play(id, force) {
 
 function switchMedia(force = false) {
   const result = getResumeTab(state.mediaPlaying);
-  state.mediaPlaying = result;
   if (result !== null) {
+    if (state.media.has(result)) {
+      state.mediaPlaying = result;
+    } else {
+      state.mediaPlaying = null;
+      if (state.pendingMedia.has(result)) {
+        state.pendingAuthorized.add(result);
+      }
+    }
     play(result, force);
+  } else {
+    state.mediaPlaying = null;
   }
 }
 
@@ -1476,35 +1690,57 @@ function autoResume(id) {
   }
   if (state.micTabs.size > 0) {
     if (id === state.mediaPlaying) {
-      state.mediaPlaying = [...state.micTabs][state.micTabs.size - 1];
+      state.mediaPlaying = null;
+      state.heldByMic = true;
     }
     return;
   }
   const hasPausedActivePending =
     state.activeTab !== null &&
     state.activeTab !== id &&
-    state.pendingMedia.has(state.activeTab) &&
-    !state.pendingAuthorized.has(state.activeTab);
+    isPausedPending(state.activeTab);
   const blockedByOther =
     state.otherTabs.size > 0 && !hasProperty(options, 'ignoreother');
-  if (
-    hasProperty(options, 'disableresume') ||
-    (state.media.size === 0 && !hasPausedActivePending) ||
-    blockedByOther
-  ) {
+  if (blockedByOther) {
+    if (id === state.mediaPlaying) state.mediaPlaying = null;
+    if (
+      state.media.size > 0 ||
+      hasPausedActivePending ||
+      [...state.backgroundaudio].some((bgId) => isPausedPending(bgId))
+    ) {
+      state.heldByOther = true;
+    }
+    if (
+      state.activeTab !== null &&
+      state.activeTab !== id &&
+      (hasResumableMedia(state.activeTab) ||
+        state.mutedTabs.has(state.activeTab))
+    ) {
+      releaseTab(state.activeTab);
+    }
+    return;
+  }
+  if (hasProperty(options, 'disableresume')) {
     if (id === state.mediaPlaying) state.mediaPlaying = null;
     if (
       state.activeTab !== null &&
       state.activeTab !== id &&
-      (state.media.has(state.activeTab) ||
-        hasPausedActivePending ||
+      (hasResumableMedia(state.activeTab) ||
         state.mutedTabs.has(state.activeTab))
     ) {
-      if (blockedByOther) {
-        releaseTab(state.activeTab);
-      } else if (hasProperty(options, 'disableresume')) {
-        play(state.activeTab);
-      }
+      play(state.activeTab);
+    }
+    return;
+  }
+  const next = getResumeTab(id);
+  if (next === null) {
+    if (id === state.mediaPlaying) state.mediaPlaying = null;
+    if (
+      state.activeTab !== null &&
+      state.activeTab !== id &&
+      state.mutedTabs.has(state.activeTab)
+    ) {
+      play(state.activeTab);
     }
     return;
   }
@@ -1512,18 +1748,16 @@ function autoResume(id) {
     hasProperty(options, 'multipletabs') &&
     state.backgroundaudio.size === 0
   ) {
-    const next = getResumeTab(id);
-    state.mediaPlaying = next;
+    state.mediaPlaying = state.media.has(next) ? next : null;
     // Resume all non-legacy tabs when multipletabs is enabled.
-    if (next !== null) {
-      for (const tabId of state.media) {
-        if (!state.legacyMedia.has(tabId)) {
-          play(tabId);
-        }
+    for (const tabId of state.media) {
+      if (tabId !== id && !state.legacyMedia.has(tabId)) {
+        play(tabId);
       }
-      if (state.pendingMedia.has(next)) {
-        play(next);
-      }
+    }
+    if (state.pendingMedia.has(next)) {
+      state.pendingAuthorized.add(next);
+      play(next);
     }
     return;
   }
@@ -1576,7 +1810,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
           if (remove(openerId)) changed = true;
         } else if (!openerTab.audible) {
           state.otherTabs.delete(openerId);
-          onPause(openerId);
+          if (!onPause(openerId)) maybeResumeAfterHold();
           changed = true;
         }
       }
@@ -1584,13 +1818,15 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
         state.micTabs.has(openerId) &&
         (await send(openerId, 'hasMic')) !== 'true'
       ) {
-        onMicStop(openerId);
+        await onMicStop(openerId);
       }
     }
     if (state.ignoredTabs.delete(tabId)) changed = true;
     if (state.audiblePiP.delete(tabId)) changed = true;
-    if (state.micTabs.delete(tabId)) changed = true;
+    const hadMic = state.micTabs.delete(tabId);
+    if (hadMic) changed = true;
     if (remove(tabId)) changed = true;
+    if (hadMic && maybeResumeAfterHold()) changed = true;
     if (changed) save();
   }, 200);
 });
@@ -1623,12 +1859,14 @@ function clearTabMediaState(tabId) {
 
 function remove(tabId) {
   let changed = clearTabMediaState(tabId);
-  if (state.otherTabs.delete(tabId)) changed = true;
+  const removedOther = state.otherTabs.delete(tabId);
+  if (removedOther) changed = true;
   if (pendingAudible.has(tabId)) {
     clearTimeout(pendingAudible.get(tabId));
     pendingAudible.delete(tabId);
   }
   if (onPause(tabId)) changed = true;
+  else if (removedOther && maybeResumeAfterHold()) changed = true;
   if (changed) save();
   return changed;
 }
@@ -1695,8 +1933,54 @@ async function applyAudibleChange(tab, audible, isPiP = false) {
     // If no play message was received from the content script, assume there's no permission.
     if (!state.media.has(tabId)) {
       // Allow the media to check its shadow DOM and WebAudio.
-      send(tabId, 'audible', hasProperty(options, 'webaudio'));
+      const webAudioBody = hasProperty(options, 'webaudio')
+        ? hasProperty(options, 'ignoreshort')
+          ? 'ignoreshort'
+          : true
+        : false;
+      send(tabId, 'audible', webAudioBody);
       if (tab.mutedInfo?.muted && !state.audiblePiP.has(tabId)) {
+        if (stateChanged) save();
+        return;
+      }
+      if (!isPiP && hasProperty(options, 'ask')) {
+        maybeAddHostAccessRequest(tab);
+      }
+      // Debounce otherTabs when ignoreshort is enabled to filter notification sounds.
+      if (hasProperty(options, 'ignoreshort') && !state.otherTabs.has(tabId)) {
+        if (pendingAudible.has(tabId)) clearTimeout(pendingAudible.get(tabId));
+        pendingAudible.set(
+          tabId,
+          setTimeout(async () => {
+            pendingAudible.delete(tabId);
+            if (state.media.has(tabId) || state.ignoredTabs.has(tabId)) {
+              return;
+            }
+            const latestTab = await chrome.tabs.get(tabId).catch(() => null);
+            if (
+              !latestTab ||
+              (state.autoPauseWindow !== null &&
+                state.autoPauseWindow !== latestTab.windowId)
+            ) {
+              return;
+            }
+            const pipId = getPiPTabId(tabId);
+            const pipTab =
+              pipId !== null
+                ? await chrome.tabs.get(pipId).catch(() => null)
+                : null;
+            const stillAudible = Boolean(
+              !latestTab.mutedInfo?.muted &&
+              (latestTab.audible ||
+                pipTab?.audible ||
+                state.audiblePiP.has(tabId))
+            );
+            if (!stillAudible) return;
+            state.otherTabs.add(tabId);
+            save();
+            onPlay(latestTab);
+          }, shortMediaDebounce)
+        );
         if (stateChanged) save();
         return;
       }
@@ -1704,31 +1988,12 @@ async function applyAudibleChange(tab, audible, isPiP = false) {
         state.otherTabs.add(tabId);
         stateChanged = true;
       }
-      if (!isPiP && hasProperty(options, 'ask')) {
-        maybeAddHostAccessRequest(tab);
-      }
     } else if (isPiP) {
       // Check documentPictureInPicture shadow DOM even when the opener already had media.
       send(tabId, 'audible', false);
     }
-    // Debounce otherTabs when ignoreshort is enabled to filter notification sounds.
-    if (hasProperty(options, 'ignoreshort') && state.otherTabs.has(tabId)) {
-      if (pendingAudible.has(tabId)) clearTimeout(pendingAudible.get(tabId));
-      pendingAudible.set(
-        tabId,
-        setTimeout(async () => {
-          pendingAudible.delete(tabId);
-          if (state.otherTabs.has(tabId)) {
-            const latestTab = await chrome.tabs.get(tabId).catch(() => null);
-            if (latestTab) onPlay(latestTab);
-          }
-        }, shortMediaDebounce)
-      );
-      if (stateChanged) save();
-    } else {
-      if (stateChanged) save();
-      onPlay(tab, '', wasAuthorized);
-    }
+    if (stateChanged) save();
+    onPlay(tab, '', wasAuthorized);
   } else {
     // Moving media into documentPictureInPicture can make the opener tab inaudible while its PiP tab is audible (and vice versa).
     if (isPiP ? tab.audible : state.audiblePiP.has(tabId)) {
@@ -1764,10 +2029,12 @@ async function applyAudibleChange(tab, audible, isPiP = false) {
       clearTimeout(pendingWebAudio.get(tabId));
       pendingWebAudio.delete(tabId);
     }
-    if (state.otherTabs.delete(tabId)) stateChanged = true;
+    const removedOther = state.otherTabs.delete(tabId);
+    if (removedOther) stateChanged = true;
     if (state.media.has(tabId) || state.pendingMedia.has(tabId))
       send(tabId, 'inaudible');
     if (onPause(tabId)) stateChanged = true;
+    else if (removedOther && maybeResumeAfterHold()) stateChanged = true;
     if (stateChanged) save();
   }
 }
@@ -1813,8 +2080,11 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!isPiP && changeInfo.discarded) {
     let discardedChanged = false;
     if (state.audiblePiP.delete(tabId)) discardedChanged = true;
-    if (state.micTabs.delete(tabId)) discardedChanged = true;
-    if (remove(tabId) || discardedChanged) save();
+    const hadMic = state.micTabs.delete(tabId);
+    if (hadMic) discardedChanged = true;
+    if (remove(tabId)) discardedChanged = true;
+    if (hadMic && maybeResumeAfterHold()) discardedChanged = true;
+    if (discardedChanged) save();
     return;
   }
   if (hasProperty(changeInfo, 'mutedInfo')) {
@@ -1839,19 +2109,33 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     else if (!changeInfo.mutedInfo.muted && state.mutedMedia.has(tabId)) {
       state.mutedMedia.delete(tabId);
       state.mutedTabs.delete(tabId);
-      state.media.add(tabId);
+      const isAudibleNow = Boolean(tab.audible || state.audiblePiP.has(tabId));
+      if (isAudibleNow) {
+        state.pendingMedia.delete(tabId);
+        state.pendingAuthorized.delete(tabId);
+        state.media.add(tabId);
+      } else if (!state.media.has(tabId)) {
+        state.pendingMedia.add(tabId);
+      }
       if (
-        !state.locked &&
-        !state.manualPaused &&
-        (state.micTabs.size === 0 || state.micTabs.has(tabId))
+        state.locked ||
+        state.manualPaused ||
+        (state.micTabs.size > 0 && !state.micTabs.has(tabId))
       ) {
-        state.mediaPlaying = tabId;
+        if (isAudibleNow) pause(tabId);
+      } else {
+        if (!isAudibleNow) {
+          state.pendingAuthorized.add(tabId);
+        }
         play(tabId, true);
+        if (isAudibleNow) {
+          onPlay(tab, '', true);
+        }
       }
       save();
     } else if (changeInfo.mutedInfo.muted && state.otherTabs.has(tabId)) {
       state.otherTabs.delete(tabId);
-      onPause(tabId);
+      if (!onPause(tabId)) maybeResumeAfterHold();
       save();
     } else if (
       !changeInfo.mutedInfo.muted &&
@@ -1936,7 +2220,14 @@ async function pauseOther(
 }
 
 async function Broadcast(message) {
-  state.media.forEach((id) => {
+  const targets = new Set([
+    ...state.media,
+    ...state.pendingMedia,
+    ...(state.activeTab !== null && state.mutedTabs.has(state.activeTab)
+      ? [state.activeTab]
+      : [])
+  ]);
+  targets.forEach((id) => {
     send(id, message);
   });
 }
@@ -2202,6 +2493,8 @@ async function executeInDocuments(tabId, documentIds, details) {
 
 async function syncSingleTabDocuments(
   targetTabId,
+  origins,
+  targetOrigins,
   currentExclude,
   excludedPatterns,
   optionalFiles,
@@ -2209,14 +2502,15 @@ async function syncSingleTabDocuments(
   tabFileFallbackUrl
 ) {
   const probed = await probeTabDocuments(targetTabId);
+  const hasAllUrls = origins.includes('<all_urls>');
   const newContentDocIds = [];
   const fullMainDocIds = [];
   const reenableDocIds = [];
   const optionalOnlyDocIds = [];
 
   // Security: entry.documentId is browser-generated and already passed host-permission
-  // checks for targetTabId; entry.result comes from an untrusted renderer and is only
-  // used to skip excluded/incompatible script injection, never for permission or unmute choices.
+  // checks for targetTabId; probeDocumentState runs in the isolated world where location
+  // is unforgeable, preventing activeTab grants from injecting into unpermitted frames.
   for (const entry of probed) {
     const documentId = entry?.documentId;
     if (typeof documentId !== 'string' || !Array.isArray(entry.result)) {
@@ -2234,11 +2528,18 @@ async function syncSingleTabDocuments(
     }
     if (contentState === 3) continue;
     const docUrl = parseMatchableUrl(rawUrl, tabFileFallbackUrl);
-    const isExcluded =
+    const isPermitted =
       docUrl !== null
-        ? matchesAnyPattern(docUrl, excludedPatterns)
-        : currentExclude.length > 0;
-    if (isExcluded) continue;
+        ? isUrlPermitted(docUrl, origins, excludedPatterns)
+        : hasAllUrls && currentExclude.length === 0;
+    if (!isPermitted) continue;
+    if (
+      targetOrigins !== null &&
+      docUrl !== null &&
+      !matchesAnyPattern(docUrl, targetOrigins)
+    ) {
+      continue;
+    }
     const allowMainWorld =
       docUrl === null || !matchesAnyPattern(docUrl, unsupportedWindowScripts);
     if (contentState === 0) {
@@ -2303,7 +2604,7 @@ async function cleanupDisabledSubframeState(tab, isTopFrame = false) {
   const tabId = tab.id;
   let changed = false;
   if (state.micTabs.has(tabId) && (await send(tabId, 'hasMic')) !== 'true') {
-    onMicStop(tabId);
+    await onMicStop(tabId, tab);
     changed = true;
   }
   if (
@@ -2337,17 +2638,27 @@ async function cleanupDisabledSubframeState(tab, isTopFrame = false) {
       state.otherTabs.add(tabId);
       if (hasProperty(options, 'ignoreother')) {
         onPause(tabId);
+      } else if (state.mediaPlaying === tabId) {
+        state.mediaPlaying = null;
+        state.heldByOther = true;
       }
     } else {
-      state.otherTabs.delete(tabId);
-      onPause(tabId);
+      const removedOther = state.otherTabs.delete(tabId);
+      if (!onPause(tabId) && removedOther) {
+        maybeResumeAfterHold();
+      }
     }
     changed = true;
   }
   return changed;
 }
 
-async function verifySenderDocumentAccess(sender, senderTab, checkPermissions) {
+async function verifySenderDocumentAccess(
+  sender,
+  senderTab,
+  checkPermissions,
+  permittedOrigins = null
+) {
   const tabFileFallbackUrl =
     (sender.tab.url?.startsWith('file:')
       ? parseMatchableUrl(sender.tab.url)
@@ -2360,13 +2671,20 @@ async function verifySenderDocumentAccess(sender, senderTab, checkPermissions) {
     parseMatchableUrl(sender.origin, tabFileFallbackUrl);
   let permitted = true;
   if (checkPermissions) {
-    const originPattern =
-      senderUrl !== null ? toOriginPattern(senderUrl) : '<all_urls>';
-    permitted =
-      originPattern !== null &&
-      (await chrome.permissions
-        .contains({origins: [originPattern]})
-        .catch(() => false));
+    if (Array.isArray(permittedOrigins)) {
+      permitted =
+        senderUrl !== null
+          ? matchesAnyPattern(senderUrl, permittedOrigins)
+          : permittedOrigins.includes('<all_urls>');
+    } else {
+      const originPattern =
+        senderUrl !== null ? toOriginPattern(senderUrl) : '<all_urls>';
+      permitted =
+        originPattern !== null &&
+        (await chrome.permissions
+          .contains({origins: [originPattern]})
+          .catch(() => false));
+    }
   }
   let excluded = false;
   if (permitted) {
@@ -2401,10 +2719,20 @@ function isTrackableTab(tab) {
   );
 }
 
-async function syncExtensionScripts({injectOptional = false} = {}) {
+async function syncExtensionScripts({
+  injectOptional = false,
+  targetOrigins = null
+} = {}) {
   await initializationCompletePromise;
   const origins = await syncContentScripts();
   if (origins.length === 0) return;
+  const scopedOrigins =
+    !injectOptional &&
+    Array.isArray(targetOrigins) &&
+    targetOrigins.length > 0 &&
+    !targetOrigins.includes('<all_urls>')
+      ? targetOrigins
+      : null;
   const currentExclude = await getExclude();
   const excludedPatterns = currentExclude.concat(unsupportedScripts);
   const tabs = await chrome.tabs.query({discarded: false});
@@ -2430,41 +2758,18 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
     }
   }
   const optionalFiles = getOptionalScriptFiles();
-  let isOriginPermitted = null;
-  if (!origins.includes('<all_urls>')) {
-    const originPermCache = new Map();
-    isOriginPermitted = (originPattern) => {
-      let cached = originPermCache.get(originPattern);
-      if (cached === undefined) {
-        cached = chrome.permissions
-          .contains({origins: [originPattern]})
-          .catch(() => false);
-        originPermCache.set(originPattern, cached);
-      }
-      return cached;
-    };
-  }
   await Promise.all(
     tabs.map(async (tab) => {
       if (!isTrackableTab(tab)) return;
       const tabParsedUrl = parseMatchableUrl(tab.url);
-      const tabOriginPattern =
-        tabParsedUrl !== null ? toOriginPattern(tabParsedUrl) : null;
-      // Security: Skip tabs whose visible top-level URL is only exposed via temporary
-      // activeTab rather than persisted host permissions.
-      if (
-        isOriginPermitted !== null &&
-        tabOriginPattern !== null &&
-        !(await isOriginPermitted(tabOriginPattern))
-      ) {
-        return;
-      }
       const tabFileFallbackUrl =
         tabParsedUrl?.protocol === 'file:' ? tabParsedUrl : null;
       const pipId = getPiPTabId(tab.id);
       const results = await Promise.all([
         syncSingleTabDocuments(
           tab.id,
+          origins,
+          scopedOrigins,
           currentExclude,
           excludedPatterns,
           optionalFiles,
@@ -2474,6 +2779,8 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
         pipId !== null
           ? syncSingleTabDocuments(
               pipId,
+              origins,
+              scopedOrigins,
               currentExclude,
               excludedPatterns,
               optionalFiles,
@@ -2516,12 +2823,15 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
           (tab.audible || state.audiblePiP.has(tab.id)) &&
           !state.media.has(tab.id)
         ) {
+          const webAudioBody = hasProperty(options, 'ignoreshort')
+            ? 'ignoreshort'
+            : true;
           for (const {tabId: docTabId, documentId} of syncedOptionalDocs) {
             syncTasks.push(
               chrome.tabs
                 .sendMessage(
                   docTabId,
-                  {type: 'audible', body: true},
+                  {type: 'audible', body: webAudioBody},
                   {documentId}
                 )
                 .catch(() => {})
@@ -2547,7 +2857,7 @@ function handleExcludeChange(prevExclude, nextExclude) {
       (p) => !nextExclude.includes(p)
     );
     if (removedExclusions.length > 0) {
-      await syncExtensionScripts();
+      await syncExtensionScripts({targetOrigins: removedExclusions});
     }
     if (addedExclusions.length === 0) return;
     const origins =
@@ -2564,8 +2874,13 @@ function handleExcludeChange(prevExclude, nextExclude) {
   });
 }
 
-function handlePermissionsAdded() {
-  return updateExtensionScripts();
+function handlePermissionsAdded(permissions) {
+  pongPermittedOrigins = null;
+  return updateExtensionScripts({
+    targetOrigins: Array.isArray(permissions?.origins)
+      ? permissions.origins
+      : null
+  });
 }
 
 function handlePermissionsRemoved() {
@@ -2582,7 +2897,7 @@ function handlePermissionsRemoved() {
       save();
       return;
     }
-    allowPong(true);
+    allowPong(true, origins);
     await Promise.all(
       tabs.map((tab) => (isTrackableTab(tab) ? send(tab.id, 'ping') : null))
     );
@@ -2593,9 +2908,8 @@ function handlePermissionsRemoved() {
 function resumeFromLock() {
   if (!state.locked) return;
   state.locked = false;
-  const preferred = state.lastLocked;
-  state.lastLocked = null;
-  resumeFromHold(preferred, false);
+  const {tabId, force} = getStoredPreferred();
+  resumeFromHold(tabId, force);
   save();
 }
 
@@ -2606,12 +2920,13 @@ async function checkIdle(userState) {
     if (state.locked) return;
     // Security: While locked, no media should be playing and state.locked should stay true.
     state.locked = true;
-    state.lastLocked =
-      state.mediaPlaying !== null && !state.micTabs.has(state.mediaPlaying)
-        ? state.mediaPlaying
-        : null;
-    if (state.lastLocked !== null) {
-      state.lastPlaying = state.lastLocked;
+    if (
+      state.mediaPlaying !== null &&
+      !state.micTabs.has(state.mediaPlaying) &&
+      !state.otherTabs.has(state.mediaPlaying)
+    ) {
+      state.lastLocked = state.mediaPlaying;
+      state.lastPlaying = state.mediaPlaying;
     }
     state.mediaPlaying = null;
     save();

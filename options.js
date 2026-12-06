@@ -78,6 +78,8 @@ var currentSitePattern = null;
 var currentSiteHost = null;
 var currentSiteUrl = null;
 var currentSiteIsFile = false;
+var currentSiteHasPerm = false;
+var sitePermCheckSeq = 0;
 var currentTab = null;
 var permissionsTouchedByUser = false;
 var syncHydrated = false;
@@ -674,28 +676,50 @@ if (siteExcludeEl) {
   });
 }
 
-function hasBroaderPatternForUrl(url, exactPattern, list) {
-  for (const pattern of list) {
+function hasBroaderExcludeForUrl(url, exactPattern) {
+  for (const pattern of excludeList) {
     if (pattern === exactPattern) continue;
     if (matchesUrlPattern(url, pattern)) return true;
   }
   return false;
 }
 
+function updateCurrentSitePermission(onUpdated) {
+  const seq = ++sitePermCheckSeq;
+  if (!currentSitePattern || !permissionsHydrated || permissions.length === 0) {
+    currentSiteHasPerm = false;
+    onUpdated?.();
+    return;
+  }
+  const targetPattern = currentSitePattern;
+  chrome.permissions.contains({origins: [targetPattern]}, (granted) => {
+    void chrome.runtime.lastError;
+    if (seq !== sitePermCheckSeq || currentSitePattern !== targetPattern) {
+      return;
+    }
+    currentSiteHasPerm = Boolean(granted);
+    if (onUpdated) {
+      onUpdated();
+    } else {
+      syncRequestAccessVisibility();
+      syncTabContext();
+    }
+  });
+}
+
 function getCurrentSiteAccess() {
+  const hasHostAccess = currentSiteHasPerm;
   const hasExactPerm = Boolean(
-    currentSitePattern && permissions.includes(currentSitePattern)
+    hasHostAccess &&
+    currentSitePattern &&
+    permissions.includes(currentSitePattern)
   );
-  const coveredByBroader = currentSiteIsFile
-    ? permissions.includes('<all_urls>')
-    : Boolean(
-        currentSiteUrl &&
-        hasBroaderPatternForUrl(currentSiteUrl, currentSitePattern, permissions)
-      );
+  const coveredByBroader =
+    hasHostAccess && (!hasExactPerm || permissions.includes('<all_urls>'));
   return {
     hasExactPerm,
     coveredByBroader,
-    hasHostAccess: hasExactPerm || coveredByBroader
+    hasHostAccess
   };
 }
 
@@ -707,7 +731,7 @@ function getCurrentSiteExclusion() {
     ? excludeList.includes('<all_urls>')
     : Boolean(
         currentSiteUrl &&
-        hasBroaderPatternForUrl(currentSiteUrl, currentSitePattern, excludeList)
+        hasBroaderExcludeForUrl(currentSiteUrl, currentSitePattern)
       );
   return {
     hasExactExclude,
@@ -920,6 +944,7 @@ function refreshCurrentTab() {
       currentSiteHost = null;
       currentSiteUrl = null;
       currentSiteIsFile = false;
+      currentSiteHasPerm = false;
       refreshAudibleTabs();
       syncRequestAccessVisibility();
       syncTabContext();
@@ -962,6 +987,7 @@ function refreshCurrentTab() {
       currentSiteHost = null;
       currentSiteUrl = null;
       currentSiteIsFile = false;
+      currentSiteHasPerm = false;
 
       if (typeof tab.url === 'string' && /^https?:\/\//.test(tab.url)) {
         let url = null;
@@ -1008,8 +1034,10 @@ function refreshCurrentTab() {
 
     syncSiteExcludeCheckbox();
     refreshAudibleTabs();
-    syncRequestAccessVisibility();
-    syncTabContext();
+    updateCurrentSitePermission(() => {
+      syncRequestAccessVisibility();
+      syncTabContext();
+    });
   });
 }
 
@@ -1025,6 +1053,9 @@ function refreshCurrentTab() {
   chrome.storage.session.get('state', (result) => {
     if (typeof result.state === 'object' && result.state !== null) {
       sessionState = Object.assign(sessionState, result.state);
+      if (typeof sessionState.autoPauseWindow === 'number') {
+        refreshAudibleTabs();
+      }
       syncTabContext();
     }
     sessionHydrated = true;
@@ -1125,8 +1156,10 @@ function getPermissions(focusIndex = null) {
   chrome.permissions.getAll((resp) => {
     permissions = Array.isArray(resp.origins) ? resp.origins : [];
     permissionsHydrated = true;
-    renderAllowedChips(focusIndex);
-    checkInitialHydration();
+    updateCurrentSitePermission(() => {
+      renderAllowedChips(focusIndex);
+      checkInitialHydration();
+    });
   });
 }
 

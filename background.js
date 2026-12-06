@@ -1985,7 +1985,9 @@ async function syncSingleTabDocuments(
   excludedPatterns,
   optionalFiles,
   injectOptional,
-  tabFileFallbackUrl
+  tabFileFallbackUrl,
+  isOriginPermitted,
+  tabOriginPattern
 ) {
   const probed = await probeTabDocuments(targetTabId);
   const newContentDocIds = [];
@@ -1993,9 +1995,9 @@ async function syncSingleTabDocuments(
   const reenableDocIds = [];
   const optionalOnlyDocIds = [];
 
-  // Security: entry.documentId is browser-generated and already passed host-permission
-  // checks for targetTabId; entry.result comes from an untrusted renderer and is only
-  // used to skip excluded/incompatible script injection, never for permission or unmute choices.
+  // Security: entry.documentId is browser-generated; when <all_urls> is not granted,
+  // persisted host permission is verified via chrome.permissions.contains so temporary
+  // activeTab grants never inject scripts into unpermitted origins.
   for (const entry of probed) {
     const documentId = entry?.documentId;
     if (typeof documentId !== 'string' || !Array.isArray(entry.result)) {
@@ -2018,6 +2020,21 @@ async function syncSingleTabDocuments(
         ? matchesAnyPattern(docUrl, excludedPatterns)
         : currentExclude.length > 0;
     if (isExcluded) continue;
+    if (isOriginPermitted !== null) {
+      const originPattern =
+        docUrl !== null ? toOriginPattern(docUrl) : '<all_urls>';
+      if (originPattern === null || !(await isOriginPermitted(originPattern))) {
+        continue;
+      }
+      if (
+        entry.frameId === 0 &&
+        tabOriginPattern !== null &&
+        tabOriginPattern !== originPattern &&
+        !(await isOriginPermitted(tabOriginPattern))
+      ) {
+        continue;
+      }
+    }
     const allowMainWorld =
       docUrl === null || !matchesAnyPattern(docUrl, unsupportedWindowScripts);
     if (contentState === 0) {
@@ -2208,12 +2225,28 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
     }
   }
   const optionalFiles = getOptionalScriptFiles();
+  let isOriginPermitted = null;
+  if (!origins.includes('<all_urls>')) {
+    const originPermCache = new Map();
+    isOriginPermitted = (originPattern) => {
+      let cached = originPermCache.get(originPattern);
+      if (cached === undefined) {
+        cached = chrome.permissions
+          .contains({origins: [originPattern]})
+          .catch(() => false);
+        originPermCache.set(originPattern, cached);
+      }
+      return cached;
+    };
+  }
   await Promise.all(
     tabs.map(async (tab) => {
       if (!isTrackableTab(tab)) return;
       const tabParsedUrl = parseMatchableUrl(tab.url);
       const tabFileFallbackUrl =
         tabParsedUrl?.protocol === 'file:' ? tabParsedUrl : null;
+      const tabOriginPattern =
+        tabParsedUrl !== null ? toOriginPattern(tabParsedUrl) : null;
       const pipId = getPiPTabId(tab.id);
       const results = await Promise.all([
         syncSingleTabDocuments(
@@ -2222,7 +2255,9 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
           excludedPatterns,
           optionalFiles,
           injectOptional,
-          tabFileFallbackUrl
+          tabFileFallbackUrl,
+          isOriginPermitted,
+          tabOriginPattern
         ),
         pipId !== null
           ? syncSingleTabDocuments(
@@ -2231,7 +2266,9 @@ async function syncExtensionScripts({injectOptional = false} = {}) {
               excludedPatterns,
               optionalFiles,
               injectOptional,
-              tabFileFallbackUrl
+              tabFileFallbackUrl,
+              isOriginPermitted,
+              null
             )
           : null
       ]);

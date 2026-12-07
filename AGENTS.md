@@ -1,0 +1,4 @@
+- Avoid overengineering, putting code in hot paths, hiding unexpected error messages
+- Only support latest browser version
+- curl browser source code when unsure
+- Migration must only happen in chrome.storage.onChanged/chrome.runtime.onInstalled

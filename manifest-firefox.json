@@ -83,13 +83,12 @@
   },
   "options_ui": {
     "page": "options.html",
-    "open_in_tab": false,
-    "browser_style": false
+    "open_in_tab": false
   },
   "developer": {
     "name": "NDevTK",
     "url": "https://github.com/NDevTK/AutoPause"
   },
-  "optional_permissions": ["<all_urls>"],
+  "optional_host_permissions": ["<all_urls>"],
   "manifest_version": 3
 }

@@ -648,9 +648,9 @@ function syncSiteExcludeCheckbox() {
   }
 }
 
-function hasBroaderPermissionForUrl(url, exactPattern) {
+function hasBroaderPatternForUrl(patterns, url, exactPattern) {
   const urlHost = url.hostname.replace(/\.+$/, '');
-  for (const perm of permissions) {
+  for (const perm of patterns) {
     if (perm === exactPattern) continue;
     if (perm === '<all_urls>') return true;
     const schemeSep = perm.indexOf('://');
@@ -703,10 +703,15 @@ function getCurrentSiteAccess() {
   if (currentSiteIsFile) {
     const hasExactPerm = permissions.includes('file:///*');
     const coveredByBroader = permissions.includes('<all_urls>');
+    const hasExactExclude = excludeList.includes('file:///*');
+    const coveredByBroaderExclude = excludeList.includes('<all_urls>');
     return {
       hasExactPerm,
       coveredByBroader,
-      hasHostAccess: hasExactPerm || coveredByBroader
+      hasHostAccess: hasExactPerm || coveredByBroader,
+      hasExactExclude,
+      coveredByBroaderExclude,
+      isExcluded: hasExactExclude || coveredByBroaderExclude
     };
   }
   const hasExactPerm = Boolean(
@@ -714,12 +719,22 @@ function getCurrentSiteAccess() {
   );
   const coveredByBroader = Boolean(
     currentSiteUrl &&
-    hasBroaderPermissionForUrl(currentSiteUrl, currentSitePattern)
+    hasBroaderPatternForUrl(permissions, currentSiteUrl, currentSitePattern)
+  );
+  const hasExactExclude = Boolean(
+    currentSitePattern && excludeList.includes(currentSitePattern)
+  );
+  const coveredByBroaderExclude = Boolean(
+    currentSiteUrl &&
+    hasBroaderPatternForUrl(excludeList, currentSiteUrl, currentSitePattern)
   );
   return {
     hasExactPerm,
     coveredByBroader,
-    hasHostAccess: hasExactPerm || coveredByBroader
+    hasHostAccess: hasExactPerm || coveredByBroader,
+    hasExactExclude,
+    coveredByBroaderExclude,
+    isExcluded: hasExactExclude || coveredByBroaderExclude
   };
 }
 
@@ -731,8 +746,14 @@ function syncRequestAccessVisibility() {
   const tabActions = document.getElementById('tabactions');
   const noPermMode = hasProperty(options, 'nopermission');
   const hasAllUrls = permissions.includes('<all_urls>');
-  const {hasExactPerm, coveredByBroader, hasHostAccess} =
-    getCurrentSiteAccess();
+  const {
+    hasExactPerm,
+    coveredByBroader,
+    hasHostAccess,
+    hasExactExclude,
+    coveredByBroaderExclude,
+    isExcluded
+  } = getCurrentSiteAccess();
   const showRequest = Boolean(
     permissionsHydrated &&
     currentTab &&
@@ -748,9 +769,6 @@ function syncRequestAccessVisibility() {
     !noPermMode &&
     !hasAllUrls
   );
-  const isExcluded = Boolean(
-    currentSitePattern && excludeList.includes(currentSitePattern)
-  );
   const canRevokeDirectly = Boolean(
     permissionsHydrated &&
     currentTab &&
@@ -765,7 +783,8 @@ function syncRequestAccessVisibility() {
     permissionsHydrated &&
     currentTab &&
     currentSitePattern &&
-    (isExcluded || (hasHostAccess && !canRevokeDirectly && !noPermMode))
+    !coveredByBroaderExclude &&
+    (hasExactExclude || (hasHostAccess && !canRevokeDirectly && !noPermMode))
   );
 
   if (requestAccess) requestAccess.hidden = !showRequest;
@@ -823,10 +842,7 @@ function syncTabContext() {
   } else if (!permissionsHydrated) {
     setTabStatus('', '');
   } else if (currentSiteHost) {
-    const {hasHostAccess} = getCurrentSiteAccess();
-    const isExcluded = currentSiteIsFile
-      ? excludeList.includes('file:///*')
-      : Boolean(currentSitePattern && excludeList.includes(currentSitePattern));
+    const {hasHostAccess, isExcluded} = getCurrentSiteAccess();
     if (!hasHostAccess) {
       setTabStatus(`Not allowed on ${currentSiteHost}`, 'status-muted');
     } else if (isExcluded) {

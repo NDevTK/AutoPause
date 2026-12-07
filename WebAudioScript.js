@@ -6,7 +6,7 @@
   if (window.autoPauseWebAudioInjected) return;
   window.autoPauseWebAudioInjected = true;
 
-  const NativeAudioContext = window.AudioContext || window.webkitAudioContext;
+  const NativeAudioContext = window.AudioContext;
   if (!NativeAudioContext || !window.AudioNode?.prototype?.connect) return;
 
   const NativeMediaElementSource = window.MediaElementAudioSourceNode;

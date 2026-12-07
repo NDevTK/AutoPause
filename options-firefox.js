@@ -73,6 +73,9 @@ function shortcutFromKeyboardEvent(event) {
     };
   }
   if (mediaKeys.has(main.key)) {
+    if (event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) {
+      return {error: 'Media keys cannot be combined with modifier keys'};
+    }
     return {shortcut: main.key};
   }
 
@@ -86,8 +89,8 @@ function shortcutFromKeyboardEvent(event) {
   if (event.altKey) primaryMods.push('Alt');
 
   if (primaryMods.length === 0) {
-    if (main.standalone && !event.shiftKey) {
-      return {shortcut: main.key};
+    if (main.standalone) {
+      return {shortcut: event.shiftKey ? `Shift+${main.key}` : main.key};
     }
     return {
       error: isMac

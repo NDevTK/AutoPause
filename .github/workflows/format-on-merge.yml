@@ -21,13 +21,13 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '22'
 
       - name: Run Prettier
         run: |
-          npx prettier . --write --single-quote --no-bracket-spacing --bracket-same-line --trailing-comma none --cache --cache-location=prettier_cache
+          npx prettier . --write --single-quote --no-bracket-spacing --bracket-same-line --trailing-comma none
           git config --global user.email "sync@corp.google.com"
 
       - name: Configure git

@@ -32,6 +32,8 @@
     return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   }
 
+  var TrackedPiPWindows = new WeakSet();
+
   // Pair a newly opened documentPictureInPicture window with its opener tab at document_start before any page listener can exist.
   if (window.opener && window === window.top) {
     const pipPairController = new AbortController();
@@ -40,10 +42,10 @@
       (event) => {
         if (!isDocumentPiP()) return;
         event.stopImmediatePropagation();
-        pipPairController.abort();
         if (disabled) return;
         const token = messageDataGetter?.call(event);
-        if (typeof token === 'string' && token.length === 32) {
+        if (typeof token === 'string' && /^[0-9a-f]{32}$/.test(token)) {
+          pipPairController.abort();
           send('documentPiPWindow', token);
         }
       },
@@ -55,72 +57,74 @@
     );
   }
 
+  function trackDocumentPiP(pipWin, report = true) {
+    if (!pipWin || pipWin.closed || TrackedPiPWindows.has(pipWin)) return;
+    let pipDoc;
+    try {
+      pipDoc = pipWin.document;
+    } catch {
+      return;
+    }
+    if (!pipDoc) return;
+    TrackedPiPWindows.add(pipWin);
+    const token = randomPiPToken();
+    send('documentPiPOpener', token);
+    dispatchEventFn.call(
+      pipWin,
+      new MessageEvent('autopauseextension-pip', {data: token})
+    );
+    // Track media in the top documentPictureInPicture window from the opener tab.
+    addListener(pipDoc);
+    // WindowScript in the documentPictureInPicture window hands its detached/shadow media to the opener.
+    pipWin.addEventListener('autopauseextension-media', onMediaHandoff, {
+      capture: true,
+      passive: true
+    });
+    pipWin.addEventListener('autopauseextension-mic', onMicHandoff, {
+      capture: true,
+      passive: true
+    });
+    pipWin.addEventListener('autopauseextension-webaudio', onWebAudioHandoff, {
+      capture: true,
+      passive: true
+    });
+    pipWin.addEventListener(
+      'pagehide',
+      () => {
+        // Give the page's pagehide handlers and browser window teardown time to finish; pruneDead() guards the gap.
+        setTimeout(() => {
+          if (disabled) return;
+          let removed = false;
+          Elements.forEach((data, e) => {
+            if (isDeadMedia(e)) {
+              try {
+                data.controller?.abort();
+                normalPlayback(e);
+              } catch {}
+              Elements.delete(e);
+              removed = true;
+            }
+          });
+          AudioContexts.forEach((data, ctx) => {
+            if (pruneDeadAudioCtx(ctx) && data.active) removed = true;
+          });
+          syncMic();
+          if (removed && !isPlaying()) send('pause');
+        }, 100);
+      },
+      {passive: true}
+    );
+    checkShadow(pipDoc, report);
+    checkDOM(pipDoc, report);
+  }
+
   if (window === window.top && window.documentPictureInPicture)
     documentPictureInPicture.addEventListener(
       'enter',
       (event) => {
         if (disabled) return;
         if (event.isTrusted && event instanceof DocumentPictureInPictureEvent) {
-          const token = randomPiPToken();
-          send('documentPiPOpener', token);
-          dispatchEventFn.call(
-            event.window,
-            new MessageEvent('autopauseextension-pip', {data: token})
-          );
-          const pipDoc = event.window.document;
-          // Track media in the top documentPictureInPicture window from the opener tab.
-          addListener(pipDoc);
-          // WindowScript in the documentPictureInPicture window hands its detached/shadow media to the opener.
-          event.window.addEventListener(
-            'autopauseextension-media',
-            onMediaHandoff,
-            {
-              capture: true,
-              passive: true
-            }
-          );
-          event.window.addEventListener(
-            'autopauseextension-mic',
-            onMicHandoff,
-            {
-              capture: true,
-              passive: true
-            }
-          );
-          event.window.addEventListener(
-            'autopauseextension-webaudio',
-            onWebAudioHandoff,
-            {
-              capture: true,
-              passive: true
-            }
-          );
-          event.window.addEventListener(
-            'pagehide',
-            () => {
-              // Give the page's pagehide handlers and browser window teardown time to finish; pruneDead() guards the gap.
-              setTimeout(() => {
-                if (disabled) return;
-                let removed = false;
-                Elements.forEach((data, e) => {
-                  if (isDeadMedia(e)) {
-                    try {
-                      data.controller?.abort();
-                      normalPlayback(e);
-                    } catch {}
-                    Elements.delete(e);
-                    removed = true;
-                  }
-                });
-                AudioContexts.forEach((data, ctx) => {
-                  if (pruneDeadAudioCtx(ctx) && data.active) removed = true;
-                });
-                syncMic();
-                if (removed && !isPlaying()) send('pause');
-              }, 100);
-            },
-            {passive: true}
-          );
+          trackDocumentPiP(event.window, true);
         }
       },
       {capture: true}
@@ -228,6 +232,9 @@
         break;
       case 'enable':
       case 'new': {
+        if (window === window.top && window.documentPictureInPicture?.window) {
+          trackDocumentPiP(documentPictureInPicture.window, false);
+        }
         checkShadow(document, false);
         checkDOM(document, false);
         Elements.forEach((data, e) => {
@@ -238,11 +245,11 @@
         if (PendingMicTracks.size > 0) {
           for (const [t, win] of PendingMicTracks) {
             PendingMicTracks.delete(t);
-            verifyMicTrack(t, win, false);
+            verifyMicTrack(t, win, true);
           }
         }
-        syncMic(false);
-        if (prevMic && hasMic) send('micStart', '', undefined, false);
+        syncMic(true);
+        if (prevMic && hasMic) send('micStart', '', undefined, true);
         break;
       }
     }
@@ -250,8 +257,10 @@
 
   function isPlaying() {
     checkShadow();
-    const audibleElements = [...Elements].filter((e, data) => !isMuted(e[0]));
-    if (audibleElements.length !== 0) return true;
+    for (const [e] of Elements) {
+      if (pruneDead(e)) continue;
+      if (!e.paused && !e.error && !isMuted(e)) return true;
+    }
     for (const [ctx, data] of AudioContexts) {
       if (pruneDeadAudioCtx(ctx)) continue;
       if (
@@ -265,7 +274,7 @@
 
   function isPaused(e) {
     if (pruneDead(e)) return true;
-    return e.paused || e.playbackRate === 0;
+    return e.paused || Boolean(e.error) || e.playbackRate === 0;
   }
 
   function next() {
@@ -377,16 +386,12 @@
   var mediaDevicesObj = navigator.mediaDevices;
   var enumerateDevicesFn = window.MediaDevices?.prototype?.enumerateDevices;
 
-  var audioCtxProto = (
-    window.BaseAudioContext ||
-    window.AudioContext ||
-    window.webkitAudioContext
-  )?.prototype;
+  var audioCtxProto = (window.BaseAudioContext || window.AudioContext)
+    ?.prototype;
   var audioCtxStateGetter = audioCtxProto
     ? Object.getOwnPropertyDescriptor(audioCtxProto, 'state')?.get
     : null;
-  var realAudioCtxProto = (window.AudioContext || window.webkitAudioContext)
-    ?.prototype;
+  var realAudioCtxProto = window.AudioContext?.prototype;
   var audioCtxSuspend = realAudioCtxProto?.suspend || audioCtxProto?.suspend;
   var audioCtxResume = realAudioCtxProto?.resume || audioCtxProto?.resume;
   var audioCtxLatencyGetter = realAudioCtxProto
@@ -544,32 +549,20 @@
       }
     );
 
-    src.addEventListener(
-      'pause',
-      (event) => {
-        if (disabled) return;
-        let src = event.srcElement;
-        onPause(src, controller);
-      },
-      {
-        signal: controller.signal,
-        capture: true,
-        passive: true
-      }
-    );
-
-    src.addEventListener(
-      'abort',
-      (event) => {
-        if (disabled) return;
-        onPause(event.srcElement, controller);
-      },
-      {
-        signal: controller.signal,
-        capture: true,
-        passive: true
-      }
-    );
+    for (const type of ['pause', 'abort', 'emptied', 'error']) {
+      src.addEventListener(
+        type,
+        (event) => {
+          if (disabled) return;
+          onPause(event.srcElement, controller);
+        },
+        {
+          signal: controller.signal,
+          capture: true,
+          passive: true
+        }
+      );
+    }
 
     // Don't tell the media, please.
     src.addEventListener(
@@ -776,7 +769,7 @@
 
   async function onPause(src, controller) {
     await sleep(200);
-    if (validMedia(src) && src.paused) {
+    if (validMedia(src) && (src.paused || src.error)) {
       controller.abort();
       normalPlayback(src);
       Elements.delete(src);
@@ -917,7 +910,9 @@
         MicTracks.clear();
         send('micStop');
       }
-      send('pause');
+      if (Elements.size > 0 || AudioContexts.size > 0) {
+        send('pause');
+      }
     },
     {
       passive: true
@@ -937,7 +932,9 @@
     if (disabled || isDocumentPiP()) return;
     if (!visiblePopup()) {
       checkShadow();
-      send('hidden');
+      if (Elements.size > 0 || AudioContexts.size > 0) {
+        send('hidden');
+      }
     }
   }
 
